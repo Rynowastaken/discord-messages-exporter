@@ -2356,7 +2356,12 @@ async function handleExports(
     return true;
   }
 
-  if (method !== "GET") {
+  const isExportHtml =
+    method === "POST" &&
+    parts.length === 5 &&
+    parts[3] === "checkpoint" &&
+    parts[4] === "export-html";
+  if (method !== "GET" && !isExportHtml) {
     apiError(res, "method not allowed", 405);
     return true;
   }
