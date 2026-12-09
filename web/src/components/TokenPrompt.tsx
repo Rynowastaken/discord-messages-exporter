@@ -86,7 +86,7 @@ export default function TokenPrompt({
   const storageLabel = keychain
     ? "Saved in the OS keychain"
     : encryptedFile
-      ? "Encrypted for this Windows account"
+      ? "Encrypted on this device"
       : "No secure storage — memory only";
   const envConfigured = status?.source === "env";
   const stored = status?.source === "stored";
@@ -266,7 +266,7 @@ export default function TokenPrompt({
               title={
                 canRemember
                   ? encryptedFile
-                    ? "Save encrypted for this Windows account"
+                    ? "Save in an encrypted file on this device"
                     : "Save in the operating system keychain"
                   : "No secure storage is available on this server"
               }
