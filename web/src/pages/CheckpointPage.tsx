@@ -29,6 +29,7 @@ import {
   RotateCcw,
   Sparkles,
 } from "lucide-react";
+import RelationMap from "../charts/RelationMap";
 import Avatar from "../components/Avatar";
 import ExportHeader from "../components/ExportHeader";
 import MessageMarkdown from "../components/MessageMarkdown";
@@ -764,7 +765,8 @@ export default function CheckpointPage({
               <h2 className="cp-slide-title">How the pace held up</h2>
               <span className="cp-pill">
                 <Moon size={13} strokeWidth={1.5} aria-hidden="true" />
-                {pct(stats.night_share)} posted 00:00–06:00 UTC
+                {pct(stats.night_share)} posted 00:00–06:00{" "}
+                {stats.timezone_label || "local"}
               </span>
             </header>
 
@@ -796,7 +798,9 @@ export default function CheckpointPage({
                 </span>
               </div>
               <div className="cp-stat-tile">
-                <span className="cp-stat-label">Busiest hour · UTC</span>
+                <span className="cp-stat-label">
+                  Busiest hour · {stats.timezone_label || "local"}
+                </span>
                 <strong className="cp-stat-value">
                   {stats.busiest_hour
                     ? `${WEEKDAYS[stats.busiest_hour.weekday]} ${String(
@@ -1163,6 +1167,7 @@ export default function CheckpointPage({
                 )}
               </div>
             </div>
+            <RelationMap graph={checkpoint.relation_graph} />
           </div>
         );
       }

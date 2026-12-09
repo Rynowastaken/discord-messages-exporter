@@ -60,22 +60,36 @@ export function authorLabel(message: ExplorerMessage): string {
   );
 }
 
-const MESSAGE_TIMESTAMP_FORMATTER = new Intl.DateTimeFormat("en-GB", {
-  year: "numeric",
-  month: "short",
-  day: "2-digit",
-  hour: "2-digit",
-  minute: "2-digit",
-  hour12: false,
-  timeZone: "UTC",
-  timeZoneName: "short",
-});
+const TIMESTAMP_FORMATTERS = new Map<string, Intl.DateTimeFormat>();
 
-export function messageTimestamp(iso: string): string {
+function getTimestampFormatter(timeZone?: string): Intl.DateTimeFormat {
+  const key = timeZone || "__local__";
+  const cached = TIMESTAMP_FORMATTERS.get(key);
+  if (cached) return cached;
+  const options: Intl.DateTimeFormatOptions = {
+    year: "numeric",
+    month: "short",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+    hour12: false,
+    timeZoneName: "short",
+  };
+  if (timeZone) options.timeZone = timeZone;
+  const formatter = new Intl.DateTimeFormat("en-GB", options);
+  TIMESTAMP_FORMATTERS.set(key, formatter);
+  return formatter;
+}
+
+export function messageTimestamp(iso: string, timeZone?: string): string {
   if (!iso) return "no timestamp";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return MESSAGE_TIMESTAMP_FORMATTER.format(date);
+  try {
+    return getTimestampFormatter(timeZone).format(date);
+  } catch {
+    return getTimestampFormatter().format(date);
+  }
 }
 
 export function discordMessageUrl(

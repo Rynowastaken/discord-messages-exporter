@@ -170,6 +170,8 @@ export interface ExportFilters {
 
 export interface ExportStats {
   scope: "all" | "filtered";
+  timezone: string;
+  timezone_label: string;
   total: number;
   authors: number;
   channels: number;
@@ -300,6 +302,30 @@ export interface CheckpointMonthlyPoint {
   count: number;
 }
 
+export interface CheckpointRelationNode {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  messages: number;
+  replies_sent: number;
+  replies_received: number;
+  is_focus?: boolean;
+}
+
+export interface CheckpointRelationEdge {
+  source: string;
+  target: string;
+  count: number;
+}
+
+export interface CheckpointRelationGraph {
+  mode: "server" | "author";
+  nodes: CheckpointRelationNode[];
+  edges: CheckpointRelationEdge[];
+  total_replies: number;
+}
+
 export interface CheckpointData {
   year: number | null;
   available_years: number[];
@@ -313,6 +339,7 @@ export interface CheckpointData {
   media_rate: number;
   top_authors_rich: CheckpointAuthor[];
   top_sidekick: CheckpointSidekick | null;
+  relation_graph: CheckpointRelationGraph;
   monthly_series: CheckpointMonthlyPoint[];
   highlights: CheckpointHighlights;
   archetype: CheckpointArchetype | null;
@@ -401,6 +428,48 @@ export function configureExportLibrary(options: {
 
 function nowIso(): string {
   return new Date().toISOString();
+}
+
+const DATE_ONLY_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
+
+function hostTimezoneInfo(): { timezone: string; timezone_label: string } {
+  const timezone =
+    Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  let timezone_label = timezone;
+  try {
+    const parts = new Intl.DateTimeFormat("en-US", {
+      timeZone: timezone,
+      timeZoneName: "shortOffset",
+    }).formatToParts(new Date());
+    const offset = parts.find((part) => part.type === "timeZoneName")?.value;
+    if (offset) {
+      timezone_label = offset === "GMT" ? "UTC" : offset;
+    }
+  } catch {
+    // Fall back to the resolved IANA timezone name.
+  }
+  return { timezone, timezone_label };
+}
+
+function localBoundaryToUtc(date: Date, edge: "start" | "end"): string {
+  const iso = date.toISOString();
+  // Omit .000Z on lower bounds so exact-second +00:00 rows sort >= from.
+  return edge === "start" ? iso.slice(0, 19) : iso;
+}
+
+function normalizeDateBound(value: string, edge: "start" | "end"): string {
+  const match = DATE_ONLY_RE.exec(value.trim());
+  if (!match) return value;
+  const year = Number(match[1]);
+  const month = Number(match[2]) - 1;
+  const day = Number(match[3]);
+  const boundary =
+    edge === "start"
+      ? new Date(year, month, day, 0, 0, 0, 0)
+      : new Date(year, month, day, 23, 59, 59, 999);
+  return Number.isNaN(boundary.getTime())
+    ? value
+    : localBoundaryToUtc(boundary, edge);
 }
 
 function asNumber(value: unknown, fallback = 0): number {
@@ -1635,18 +1704,18 @@ function buildFilter(
   }
   if (filters.from) {
     clauses.push("m.timestamp >= ?");
-    params.push(filters.from);
+    params.push(normalizeDateBound(filters.from, "start"));
   }
   if (filters.to) {
     clauses.push("m.timestamp <= ?");
-    params.push(filters.to);
+    params.push(normalizeDateBound(filters.to, "end"));
   }
   if (filters.weekday !== undefined) {
-    clauses.push("CAST(strftime('%w', m.timestamp) AS INTEGER) = ?");
+    clauses.push("CAST(strftime('%w', m.timestamp, 'localtime') AS INTEGER) = ?");
     params.push(filters.weekday);
   }
   if (filters.hour !== undefined) {
-    clauses.push("CAST(strftime('%H', m.timestamp) AS INTEGER) = ?");
+    clauses.push("CAST(strftime('%H', m.timestamp, 'localtime') AS INTEGER) = ?");
     params.push(filters.hour);
   }
   if (filters.content && CONTENT_CLAUSES[filters.content]) {
@@ -1989,7 +2058,8 @@ export function queryStats(
 ): ExportStats | null {
   const record = records.get(id);
   if (!record || record.status !== "ready") return null;
-  const cacheKey = `${id}:${record.modified_at}:${JSON.stringify(filters)}`;
+  const tz = hostTimezoneInfo();
+  const cacheKey = `${id}:${record.modified_at}:${tz.timezone}:${tz.timezone_label}:${JSON.stringify(filters)}`;
   const cached = statsCache.get(cacheKey);
   if (cached) {
     lruSet(statsCache, cacheKey, cached);
@@ -2024,7 +2094,7 @@ export function queryStats(
     const total = asNumber(summary?.total);
     const activity = db
       .prepare(
-        `SELECT substr(m.timestamp, 1, 10) AS day, COUNT(*) AS count
+        `SELECT date(m.timestamp, 'localtime') AS day, COUNT(*) AS count
          FROM ${filter.from}${filter.where}
          GROUP BY day
          ORDER BY day ASC`
@@ -2032,8 +2102,8 @@ export function queryStats(
       .all(...filter.params) as Array<Record<string, unknown>>;
     const clock = db
       .prepare(
-        `SELECT CAST(strftime('%w', m.timestamp) AS INTEGER) AS weekday,
-                CAST(strftime('%H', m.timestamp) AS INTEGER) AS hour,
+        `SELECT CAST(strftime('%w', m.timestamp, 'localtime') AS INTEGER) AS weekday,
+                CAST(strftime('%H', m.timestamp, 'localtime') AS INTEGER) AS hour,
                 COUNT(*) AS count
          FROM ${filter.from}${filter.where}
          GROUP BY weekday, hour
@@ -2213,6 +2283,8 @@ export function queryStats(
 
   const result: ExportStats = {
     scope: hasFilters(filters) ? "filtered" : "all",
+    timezone: tz.timezone,
+    timezone_label: tz.timezone_label,
     total,
     authors: asNumber(summary?.authors),
     channels: asNumber(summary?.channels),
@@ -2362,6 +2434,9 @@ function lookupAuthorProfile(
   };
 }
 
+const MAX_RELATION_NODES = 12;
+const MAX_RELATION_EDGES = 36;
+
 function countAuthorMessages(
   db: DatabaseSync,
   authorId: string,
@@ -2375,6 +2450,32 @@ function countAuthorMessages(
     )
     .get(...scopeFilter.params, authorId) as { count?: number } | undefined;
   return asNumber(row?.count);
+}
+
+function countAuthorsMessagesBatch(
+  db: DatabaseSync,
+  authorIds: string[],
+  scopeFilter: SqlFilter
+): Map<string, number> {
+  const counts = new Map<string, number>();
+  if (!authorIds.length) return counts;
+  const placeholders = authorIds.map(() => "?").join(", ");
+  const rows = db
+    .prepare(
+      `SELECT m.author_id AS id, COUNT(*) AS count
+       FROM ${scopeFilter.from}
+       ${scopeFilter.where ? `${scopeFilter.where} AND` : "WHERE"} m.author_id IN (${placeholders})
+       GROUP BY m.author_id`
+    )
+    .all(...scopeFilter.params, ...authorIds) as Array<{
+    id?: string;
+    count?: number;
+  }>;
+  for (const row of rows) {
+    const id = sqlValue(row.id);
+    if (id) counts.set(id, asNumber(row.count));
+  }
+  return counts;
 }
 
 function buildCheckpointAuthor(
@@ -2453,7 +2554,7 @@ function classifyCheckpointArchetype(
       id: "night-owl",
       title: "Night Owl",
       icon: "Moon",
-      evidence: `${Math.round(stats.night_share * 100)}% posted between 00:00–06:00 UTC`,
+      evidence: `${Math.round(stats.night_share * 100)}% posted between 00:00–06:00 ${stats.timezone_label}`,
       metric_key: "night_share",
       metric_value: stats.night_share,
     };
@@ -2544,19 +2645,22 @@ export function queryCheckpoint(
       : null;
   const author = options.author?.trim() || null;
 
-  const cacheKey = `${id}:${record.modified_at}:${year ?? "all"}:${author ?? "all"}`;
+  const tz = hostTimezoneInfo();
+  const cacheKey = `${id}:${record.modified_at}:${tz.timezone}:${tz.timezone_label}:${year ?? "all"}:${author ?? "all"}`;
   const cached = checkpointCache.get(cacheKey);
   if (cached) {
     lruSet(checkpointCache, cacheKey, cached);
     return cached;
   }
 
-  // Use T00:00:00 (not .000Z) so exact-midnight +00:00 timestamps sort >= from.
   const yearFilters: ExportFilters =
     year !== null
       ? {
-          from: `${year}-01-01T00:00:00`,
-          to: `${year}-12-31T23:59:59.999Z`,
+          from: localBoundaryToUtc(new Date(year, 0, 1, 0, 0, 0, 0), "start"),
+          to: localBoundaryToUtc(
+            new Date(year, 11, 31, 23, 59, 59, 999),
+            "end"
+          ),
         }
       : {};
   const filters: ExportFilters = author
@@ -2573,10 +2677,9 @@ export function queryCheckpoint(
   // 1. Available calendar years across the full archive (unfiltered).
   const yearRows = db
     .prepare(
-      `SELECT DISTINCT substr(timestamp, 1, 4) AS year
+      `SELECT DISTINCT strftime('%Y', timestamp, 'localtime') AS year
        FROM messages
-       WHERE length(timestamp) >= 4
-         AND substr(timestamp, 1, 4) GLOB '[0-9][0-9][0-9][0-9]'
+       WHERE strftime('%Y', timestamp, 'localtime') GLOB '[0-9][0-9][0-9][0-9]'
        ORDER BY year DESC`
     )
     .all() as Array<{ year?: string }>;
@@ -2665,16 +2768,39 @@ export function queryCheckpoint(
     }
   }
 
-  // 5. Top reply pair ("duo") or focused author's top "sidekick".
+  // 5. Top reply pair ("duo") / focused author's "sidekick" + bounded relation graph
+  //    computed from a single reply-join pass.
   let topSidekick: CheckpointSidekick | null = null;
+  const relationScope = author ? yearSqlFilter : filter;
+  const profileMemo = new Map<string, ReturnType<typeof lookupAuthorProfile>>();
+  const getProfile = (authorId: string) => {
+    if (!profileMemo.has(authorId)) {
+      profileMemo.set(authorId, lookupAuthorProfile(db, authorId));
+    }
+    return profileMemo.get(authorId) ?? null;
+  };
+  const toAuthor = (authorId: string, msgCount: number, totalBase: number): CheckpointAuthor => {
+    const profile = getProfile(authorId);
+    const username = profile?.username || authorId;
+    const displayName = profile?.display_name || username;
+    return {
+      id: authorId,
+      username,
+      display_name: displayName,
+      avatar_url: profile?.avatar_url ?? null,
+      count: msgCount,
+      share: totalBase > 0 ? msgCount / totalBase : 0,
+    };
+  };
+
+  let relationNodes: CheckpointRelationNode[] = [];
+  let relationEdges: CheckpointRelationEdge[] = [];
+  let totalRepliesInGraph = 0;
+
   if (author) {
-    const sidekickRow = db
+    const rawEdges = db
       .prepare(
-        `SELECT
-           CASE WHEN m.author_id = ? THEN t.author_id ELSE m.author_id END AS partner_id,
-           SUM(CASE WHEN m.author_id = ? THEN 1 ELSE 0 END) AS sent,
-           SUM(CASE WHEN t.author_id = ? THEN 1 ELSE 0 END) AS received,
-           COUNT(*) AS total
+        `SELECT m.author_id AS source, t.author_id AS target, COUNT(*) AS count
          FROM ${yearSqlFilter.from}
          JOIN messages t ON t.id = m.reply_to_id
          ${yearSqlFilter.where ? `${yearSqlFilter.where} AND` : "WHERE"}
@@ -2683,47 +2809,117 @@ export function queryCheckpoint(
            AND COALESCE(t.author_id, '') <> ''
            AND m.author_id <> t.author_id
            AND (m.author_id = ? OR t.author_id = ?)
-         GROUP BY partner_id
-         ORDER BY total DESC, sent DESC, partner_id ASC
-         LIMIT 1`
+         GROUP BY m.author_id, t.author_id
+         ORDER BY count DESC, source ASC, target ASC
+         LIMIT 240`
       )
-      .get(
-        author,
-        author,
-        author,
-        ...yearSqlFilter.params,
-        author,
-        author
-      ) as
-      | {
-          partner_id?: string;
-          sent?: number;
-          received?: number;
-          total?: number;
-        }
-      | undefined;
+      .all(...yearSqlFilter.params, author, author) as Array<{
+      source?: string;
+      target?: string;
+      count?: number;
+    }>;
 
-    const partnerId = sqlValue(sidekickRow?.partner_id);
-    if (partnerId && asNumber(sidekickRow?.total) > 0) {
+    const partnerStats = new Map<string, { sent: number; received: number; total: number }>();
+    const directEdges: CheckpointRelationEdge[] = [];
+    for (const row of rawEdges) {
+      const source = sqlValue(row.source);
+      const target = sqlValue(row.target);
+      const count = asNumber(row.count);
+      if (!source || !target || count <= 0) continue;
+      directEdges.push({ source, target, count });
+      const partnerId = source === author ? target : source;
+      const entry = partnerStats.get(partnerId) ?? { sent: 0, received: 0, total: 0 };
+      if (source === author) entry.sent += count;
+      else entry.received += count;
+      entry.total += count;
+      partnerStats.set(partnerId, entry);
+    }
+
+    const sortedPartners = [...partnerStats.entries()].sort(
+      (a, b) => b[1].total - a[1].total || b[1].sent - a[1].sent || a[0].localeCompare(b[0])
+    );
+    const topPartner = sortedPartners[0];
+    if (topPartner && topPartner[1].total > 0) {
+      const [partnerId, pStats] = topPartner;
       const partnerCount = countAuthorMessages(db, partnerId, yearSqlFilter);
       topSidekick = {
         mode: "sidekick",
-        primary: buildCheckpointAuthor(db, author, stats.total, scopeTotal),
-        partner: buildCheckpointAuthor(db, partnerId, partnerCount, scopeTotal),
-        sent: asNumber(sidekickRow?.sent),
-        received: asNumber(sidekickRow?.received),
-        total: asNumber(sidekickRow?.total),
+        primary: toAuthor(author, stats.total, scopeTotal),
+        partner: toAuthor(partnerId, partnerCount, scopeTotal),
+        sent: pStats.sent,
+        received: pStats.received,
+        total: pStats.total,
       };
     }
+
+    const topPartnerIds = sortedPartners.slice(0, MAX_RELATION_NODES - 1).map(([id]) => id);
+    if (topPartnerIds.length > 0) {
+      const selectedIds = [author, ...topPartnerIds];
+      const selectedSet = new Set(selectedIds);
+      const hubEdges = directEdges
+        .filter((edge) => selectedSet.has(edge.source) && selectedSet.has(edge.target))
+        .slice(0, MAX_RELATION_EDGES);
+
+      let peerEdges: CheckpointRelationEdge[] = [];
+      const remainingBudget = MAX_RELATION_EDGES - hubEdges.length;
+      if (remainingBudget > 0 && topPartnerIds.length > 1) {
+        const ph = topPartnerIds.map(() => "?").join(", ");
+        const peerRows = db
+          .prepare(
+            `SELECT m.author_id AS source, t.author_id AS target, COUNT(*) AS count
+             FROM ${yearSqlFilter.from}
+             JOIN messages t ON t.id = m.reply_to_id
+             ${yearSqlFilter.where ? `${yearSqlFilter.where} AND` : "WHERE"}
+               COALESCE(m.reply_to_id, '') <> ''
+               AND m.author_id IN (${ph})
+               AND t.author_id IN (${ph})
+               AND m.author_id <> t.author_id
+             GROUP BY m.author_id, t.author_id
+             ORDER BY count DESC, source ASC, target ASC
+             LIMIT ?`
+          )
+          .all(...yearSqlFilter.params, ...topPartnerIds, ...topPartnerIds, remainingBudget) as Array<{
+          source?: string;
+          target?: string;
+          count?: number;
+        }>;
+        peerEdges = peerRows
+          .map((r) => ({
+            source: sqlValue(r.source),
+            target: sqlValue(r.target),
+            count: asNumber(r.count),
+          }))
+          .filter((e) => e.source && e.target && e.count > 0);
+      }
+
+      relationEdges = [...hubEdges, ...peerEdges];
+      const msgCounts = countAuthorsMessagesBatch(db, selectedIds, relationScope);
+      const sentMap = new Map<string, number>();
+      const recvMap = new Map<string, number>();
+      for (const e of relationEdges) {
+        totalRepliesInGraph += e.count;
+        sentMap.set(e.source, (sentMap.get(e.source) ?? 0) + e.count);
+        recvMap.set(e.target, (recvMap.get(e.target) ?? 0) + e.count);
+      }
+      relationNodes = selectedIds.map((id) => {
+        const p = getProfile(id);
+        const username = p?.username || id;
+        return {
+          id,
+          username,
+          display_name: p?.display_name || username,
+          avatar_url: p?.avatar_url ?? null,
+          messages: id === author ? stats.total : (msgCounts.get(id) ?? 0),
+          replies_sent: sentMap.get(id) ?? 0,
+          replies_received: recvMap.get(id) ?? 0,
+          is_focus: id === author,
+        };
+      });
+    }
   } else {
-    const duoRow = db
+    const rawEdges = db
       .prepare(
-        `SELECT
-           CASE WHEN m.author_id < t.author_id THEN m.author_id ELSE t.author_id END AS a_id,
-           CASE WHEN m.author_id < t.author_id THEN t.author_id ELSE m.author_id END AS b_id,
-           SUM(CASE WHEN m.author_id < t.author_id THEN 1 ELSE 0 END) AS a_to_b,
-           SUM(CASE WHEN m.author_id > t.author_id THEN 1 ELSE 0 END) AS b_to_a,
-           COUNT(*) AS total
+        `SELECT m.author_id AS source, t.author_id AS target, COUNT(*) AS count
          FROM ${filter.from}
          JOIN messages t ON t.id = m.reply_to_id
          ${filter.where ? `${filter.where} AND` : "WHERE"}
@@ -2731,41 +2927,98 @@ export function queryCheckpoint(
            AND COALESCE(m.author_id, '') <> ''
            AND COALESCE(t.author_id, '') <> ''
            AND m.author_id <> t.author_id
-         GROUP BY a_id, b_id
-         ORDER BY total DESC, a_id ASC, b_id ASC
-         LIMIT 1`
+         GROUP BY m.author_id, t.author_id
+         ORDER BY count DESC, source ASC, target ASC
+         LIMIT 240`
       )
-      .get(...filter.params) as
-      | {
-          a_id?: string;
-          b_id?: string;
-          a_to_b?: number;
-          b_to_a?: number;
-          total?: number;
-        }
-      | undefined;
+      .all(...filter.params) as Array<{
+      source?: string;
+      target?: string;
+      count?: number;
+    }>;
 
-    const aId = sqlValue(duoRow?.a_id);
-    const bId = sqlValue(duoRow?.b_id);
-    const pairTotal = asNumber(duoRow?.total);
-    if (aId && bId && pairTotal > 0) {
-      const aToB = asNumber(duoRow?.a_to_b);
-      const bToA = asNumber(duoRow?.b_to_a);
-      const primaryIsA = aToB >= bToA;
-      const primaryId = primaryIsA ? aId : bId;
-      const partnerId = primaryIsA ? bId : aId;
-      const primaryCount = countAuthorMessages(db, primaryId, filter);
-      const partnerCount = countAuthorMessages(db, partnerId, filter);
+    const edges: CheckpointRelationEdge[] = [];
+    const pairAgg = new Map<string, { a: string; b: string; aToB: number; bToA: number; total: number }>();
+    const degree = new Map<string, number>();
+
+    for (const row of rawEdges) {
+      const source = sqlValue(row.source);
+      const target = sqlValue(row.target);
+      const count = asNumber(row.count);
+      if (!source || !target || count <= 0) continue;
+      edges.push({ source, target, count });
+      degree.set(source, (degree.get(source) ?? 0) + count);
+      degree.set(target, (degree.get(target) ?? 0) + count);
+
+      const a = source < target ? source : target;
+      const b = source < target ? target : source;
+      const key = `${a}\0${b}`;
+      const pair = pairAgg.get(key) ?? { a, b, aToB: 0, bToA: 0, total: 0 };
+      if (source === a) pair.aToB += count;
+      else pair.bToA += count;
+      pair.total += count;
+      pairAgg.set(key, pair);
+    }
+
+    const topPair = [...pairAgg.values()].sort(
+      (x, y) => y.total - x.total || x.a.localeCompare(y.a) || x.b.localeCompare(y.b)
+    )[0];
+    if (topPair && topPair.total > 0) {
+      const primaryIsA = topPair.aToB >= topPair.bToA;
+      const primaryId = primaryIsA ? topPair.a : topPair.b;
+      const partnerId = primaryIsA ? topPair.b : topPair.a;
+      const counts = countAuthorsMessagesBatch(db, [primaryId, partnerId], filter);
       topSidekick = {
         mode: "duo",
-        primary: buildCheckpointAuthor(db, primaryId, primaryCount, stats.total),
-        partner: buildCheckpointAuthor(db, partnerId, partnerCount, stats.total),
-        sent: primaryIsA ? aToB : bToA,
-        received: primaryIsA ? bToA : aToB,
-        total: pairTotal,
+        primary: toAuthor(primaryId, counts.get(primaryId) ?? 0, stats.total),
+        partner: toAuthor(partnerId, counts.get(partnerId) ?? 0, stats.total),
+        sent: primaryIsA ? topPair.aToB : topPair.bToA,
+        received: primaryIsA ? topPair.bToA : topPair.aToB,
+        total: topPair.total,
       };
     }
+
+    const selectedIds = [...degree.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, MAX_RELATION_NODES)
+      .map(([id]) => id);
+
+    if (selectedIds.length >= 2) {
+      const selectedSet = new Set(selectedIds);
+      relationEdges = edges
+        .filter((e) => selectedSet.has(e.source) && selectedSet.has(e.target))
+        .slice(0, MAX_RELATION_EDGES);
+
+      const msgCounts = countAuthorsMessagesBatch(db, selectedIds, filter);
+      const sentMap = new Map<string, number>();
+      const recvMap = new Map<string, number>();
+      for (const e of relationEdges) {
+        totalRepliesInGraph += e.count;
+        sentMap.set(e.source, (sentMap.get(e.source) ?? 0) + e.count);
+        recvMap.set(e.target, (recvMap.get(e.target) ?? 0) + e.count);
+      }
+      relationNodes = selectedIds.map((id) => {
+        const p = getProfile(id);
+        const username = p?.username || id;
+        return {
+          id,
+          username,
+          display_name: p?.display_name || username,
+          avatar_url: p?.avatar_url ?? null,
+          messages: msgCounts.get(id) ?? 0,
+          replies_sent: sentMap.get(id) ?? 0,
+          replies_received: recvMap.get(id) ?? 0,
+        };
+      });
+    }
   }
+
+  const relationGraph: CheckpointRelationGraph = {
+    mode: author ? "author" : "server",
+    nodes: relationNodes,
+    edges: relationEdges,
+    total_replies: totalRepliesInGraph,
+  };
 
   // 6. Highlight messages (longest requires non-whitespace text; includes timestamp).
   const highlightCols =
@@ -2810,6 +3063,7 @@ export function queryCheckpoint(
     media_rate: mediaRate,
     top_authors_rich: topAuthorsRich,
     top_sidekick: topSidekick,
+    relation_graph: relationGraph,
     monthly_series: buildMonthlySeries(stats.activity, year, stats.total),
     highlights: {
       longest: toHighlightMessage(longestRow),

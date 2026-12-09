@@ -1155,6 +1155,199 @@
   }
 }
 
+/* --------------------------------------------------------- Relation map -- */
+
+.cp-relation-card,
+.cp-relation-empty {
+  margin-top: 18px;
+  padding: 16px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-tile);
+  background: var(--glass-bg, rgba(255, 255, 255, 0.02));
+}
+
+.cp-relation-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.cp-relation-sub {
+  margin: 4px 0 0;
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.cp-relation-reset {
+  padding: 4px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.74rem;
+  cursor: pointer;
+}
+
+.cp-relation-reset:hover {
+  border-color: var(--primary-ring);
+  color: var(--foreground);
+}
+
+.cp-relation-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(210px, 0.9fr);
+  gap: 16px;
+  align-items: center;
+}
+
+.cp-relation-svg {
+  width: 100%;
+  height: auto;
+  display: block;
+  overflow: visible;
+}
+
+.cp-relation-edge {
+  stroke: var(--muted);
+  color: var(--muted);
+  opacity: 0.34;
+  transition: opacity 0.16s ease, stroke 0.16s ease;
+}
+
+.cp-relation-edge--out {
+  stroke: var(--primary);
+  color: var(--primary);
+  opacity: 0.9;
+}
+
+.cp-relation-edge--in {
+  stroke: var(--accent, var(--primary));
+  color: var(--accent, var(--primary));
+  opacity: 0.75;
+}
+
+.cp-relation-edge--dim {
+  opacity: 0.1;
+}
+
+.cp-relation-node {
+  cursor: pointer;
+  outline: none;
+  transition: opacity 0.16s ease;
+}
+
+.cp-relation-node--dim {
+  opacity: 0.32;
+}
+
+.cp-relation-halo {
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 2;
+  opacity: 0.75;
+}
+
+.cp-relation-circle {
+  fill: var(--surface-active, rgba(139, 168, 156, 0.16));
+  stroke: var(--hairline);
+  stroke-width: 1.5;
+}
+
+.cp-relation-node--active .cp-relation-circle {
+  stroke: var(--primary);
+  stroke-width: 2;
+}
+
+.cp-relation-initials {
+  fill: var(--foreground);
+  font-size: 10px;
+  font-weight: 600;
+  pointer-events: none;
+}
+
+.cp-relation-label {
+  fill: var(--muted);
+  font-size: 10.5px;
+  font-weight: 500;
+  pointer-events: none;
+}
+
+.cp-relation-node--active .cp-relation-label {
+  fill: var(--foreground);
+  font-weight: 600;
+}
+
+.cp-relation-detail {
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-tile);
+  background: var(--surface, transparent);
+}
+
+.cp-relation-detail-head strong {
+  display: block;
+  color: var(--foreground);
+  font-size: 0.92rem;
+  font-weight: 600;
+}
+
+.cp-relation-detail-head span {
+  display: block;
+  margin-top: 2px;
+  color: var(--muted);
+  font-size: 0.76rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-relation-partners {
+  list-style: none;
+  margin: 10px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cp-relation-partner-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-chip);
+  background: transparent;
+  color: var(--foreground);
+  font-size: 0.76rem;
+  cursor: pointer;
+  text-align: left;
+}
+
+.cp-relation-partner-btn:hover {
+  border-color: var(--primary-ring);
+}
+
+.cp-relation-partner-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-relation-partner-counts {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+@media (max-width: 760px) {
+  .cp-relation-layout {
+    grid-template-columns: 1fr;
+  }
+}
+
 /* ----------------------------------------------------- Reduced motion -- */
 
 @media (prefers-reduced-motion: reduce) {

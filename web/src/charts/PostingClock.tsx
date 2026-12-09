@@ -11,6 +11,7 @@ export interface ClockSelection {
 
 interface PostingClockProps {
   cells: Array<{ weekday: number; hour: number; count: number }>;
+  timezoneLabel?: string;
   selected?: ClockSelection | null;
   onSelect?: (selection: ClockSelection | null) => void;
 }
@@ -23,9 +24,11 @@ function sqliteWeekday(row: number): number {
 
 function PostingClock({
   cells,
+  timezoneLabel,
   selected = null,
   onSelect,
 }: PostingClockProps) {
+  const tzLabel = timezoneLabel?.trim() || "local";
   const [hover, setHover] = useState<{
     row: number;
     hour: number;
@@ -115,13 +118,13 @@ function PostingClock({
   const selectedLabel = selected
     ? `${WEEKDAYS[(selected.weekday + 6) % 7]} ${String(
         selected.hour
-      ).padStart(2, "0")}:00 UTC`
+      ).padStart(2, "0")}:00 ${tzLabel}`
     : null;
   const readout = hover
     ? `${WEEKDAYS[hover.row]} ${String(hover.hour).padStart(
         2,
         "0"
-      )}:00 UTC · ${fmt(hover.count)} ${
+      )}:00 ${tzLabel} · ${fmt(hover.count)} ${
         hover.count === 1 ? "message" : "messages"
       }`
     : selectedLabel
@@ -141,7 +144,7 @@ function PostingClock({
         </div>
         <p>
           Busiest {WEEKDAYS[busiest.weekday]} at{" "}
-          {String(busiest.hour).padStart(2, "0")}:00 UTC ·{" "}
+          {String(busiest.hour).padStart(2, "0")}:00 {tzLabel} ·{" "}
           {fmt(busiest.count)}{" "}
           {busiest.count === 1 ? "message" : "messages"}
         </p>
@@ -149,16 +152,16 @@ function PostingClock({
 
       <p className="clock-caption">
         Each cell is one hour of the week. Brighter cells have more messages.
-        Times are UTC. Use arrow keys to move between hours.
+        Times are {tzLabel}. Use arrow keys to move between hours.
       </p>
 
       <div className="clock-scroll">
         <div
           className="clock-grid"
           role="group"
-          aria-label="Messages by weekday and hour, UTC"
+          aria-label={`Messages by weekday and hour, ${tzLabel}`}
         >
-          <span className="clock-axis-title">UTC</span>
+          <span className="clock-axis-title">{tzLabel}</span>
           {Array.from({ length: 24 }, (_, hour) => (
             <span key={hour} className="clock-hour">
               {hour % 3 === 0 || hour === 23
@@ -185,7 +188,7 @@ function PostingClock({
                 };
                 const title = `${WEEKDAYS[weekday]} ${String(
                   hour
-                ).padStart(2, "0")}:00 UTC · ${fmt(count)} messages`;
+                ).padStart(2, "0")}:00 ${tzLabel} · ${fmt(count)} messages`;
                 return (
                   <button
                     key={hour}
@@ -243,7 +246,7 @@ function PostingClock({
         <span>fewer</span>
         <span className="clock-legend-bar" aria-hidden="true" />
         <span>more messages</span>
-        <span className="clock-legend-note">per hour · UTC</span>
+        <span className="clock-legend-note">per hour · {tzLabel}</span>
       </div>
       <p className="clock-readout" aria-live="polite">
         {readout}
@@ -272,8 +275,8 @@ function PostingClock({
               }}
             >
               <strong>
-                {WEEKDAYS[hover.row]} {String(hover.hour).padStart(2, "0")}:00
-                UTC
+                {WEEKDAYS[hover.row]} {String(hover.hour).padStart(2, "0")}:00{" "}
+                {tzLabel}
               </strong>
               <span>
                 {fmt(hover.count)}{" "}

@@ -517,6 +517,8 @@ export interface MessagePage {
 
 export interface ExportStats {
   scope: "all" | "filtered";
+  timezone: string;
+  timezone_label: string;
   total: number;
   authors: number;
   channels: number;
@@ -672,6 +674,30 @@ export interface CheckpointMonthlyPoint {
   count: number;
 }
 
+export interface CheckpointRelationNode {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  messages: number;
+  replies_sent: number;
+  replies_received: number;
+  is_focus?: boolean;
+}
+
+export interface CheckpointRelationEdge {
+  source: string;
+  target: string;
+  count: number;
+}
+
+export interface CheckpointRelationGraph {
+  mode: "server" | "author";
+  nodes: CheckpointRelationNode[];
+  edges: CheckpointRelationEdge[];
+  total_replies: number;
+}
+
 export interface CheckpointData {
   year: number | null;
   available_years: number[];
@@ -685,6 +711,7 @@ export interface CheckpointData {
   media_rate: number;
   top_authors_rich: CheckpointAuthor[];
   top_sidekick: CheckpointSidekick | null;
+  relation_graph: CheckpointRelationGraph;
   monthly_series: CheckpointMonthlyPoint[];
   highlights: CheckpointHighlights;
   archetype: CheckpointArchetype | null;

@@ -214,20 +214,21 @@ export function buildCheckpointCardMetrics(
     sub: peakSub,
   };
 
+  const tzLabel = stats.timezone_label || "local";
   const tile3: CheckpointCardTile = stats.busiest_hour
     ? {
         label: "PRIME TIME",
         value: `${WEEKDAYS_SHORT[stats.busiest_hour.weekday]} ${String(
           stats.busiest_hour.hour
         ).padStart(2, "0")}:00`,
-        sub: `UTC · ${pct(stats.night_share)} ${
+        sub: `${tzLabel} · ${pct(stats.night_share)} ${
           isAuthorScope ? "after midnight" : "late-night"
         }`,
       }
     : {
         label: "NIGHT OWL",
         value: pct(stats.night_share),
-        sub: "posted 00:00–06:00 UTC",
+        sub: `posted 00:00–06:00 ${tzLabel}`,
       };
 
   const tile4: CheckpointCardTile = topWord
@@ -323,12 +324,13 @@ export function evaluateArchetype(
   const { stats, code_rate, top_authors_rich } = checkpoint;
   const topShare = top_authors_rich[0]?.share ?? 0;
 
+  const tzLabel = stats.timezone_label || "local";
   if (stats.night_share >= 0.25) {
     return {
       id: "night-owl",
       title: "Night Owl",
       icon: "Moon",
-      evidence: `${pct(stats.night_share)} posted between 00:00–06:00 UTC`,
+      evidence: `${pct(stats.night_share)} posted between 00:00–06:00 ${tzLabel}`,
       metric_key: "night_share",
       metric_value: stats.night_share,
     };

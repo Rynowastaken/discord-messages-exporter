@@ -502,7 +502,7 @@ export default function InsightsPage({ exportId }: InsightsPageProps) {
                 {stats.busiest_hour
                   ? `${fmt(stats.busiest_hour.count)} ${
                       stats.busiest_hour.count === 1 ? "message" : "messages"
-                    } · UTC`
+                    } · ${stats.timezone_label || "local"}`
                   : "no dated messages"}
               </span>
             </div>
@@ -552,7 +552,10 @@ export default function InsightsPage({ exportId }: InsightsPageProps) {
 
           <div className="insight-grid">
             <ActivityChart days={stats.activity} />
-            <PostingClock cells={stats.clock} />
+            <PostingClock
+              cells={stats.clock}
+              timezoneLabel={stats.timezone_label}
+            />
             <WordCloud exportId={exportId} words={stats.top_words} />
             <RankBars
               kicker="Authors"
