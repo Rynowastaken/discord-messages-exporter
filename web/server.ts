@@ -38,7 +38,7 @@ import {
 import { basename, extname, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { DIST_DIR, RUNS_DIR } from "./paths.js";
+import { DIST_DIR, DIST_SHARE_DIR, RUNS_DIR } from "./paths.js";
 import {
   clearStoredToken,
   initTokenStorage,
@@ -61,14 +61,15 @@ import {
   hideJobExport,
   listExports,
   prepareImport,
+  queryCheckpoint,
   queryFacets,
   queryMessage,
   queryMessages,
-  queryCheckpoint,
   queryStats,
   refreshExports,
   reindexExport,
   removeImport,
+  type CheckpointData,
   type ExportFilters,
   type MessageContentKind,
 } from "./exports.js";
@@ -2582,6 +2583,184 @@ async function maybeResolveChannelNames(
       return true;
     }
     sendJson(res, { stats, export: current });
+    return true;
+  }
+
+function safeSharedAvatar(url: string | null): string | null {
+  if (!url) return null;
+  return url.startsWith("https://cdn.discordapp.com/") ? url : null;
+}
+
+function sanitizeCheckpointForShare(
+  data: CheckpointData,
+  options: { redactHighlights?: boolean; redactWordsAndDomains?: boolean }
+): CheckpointData {
+  const cloned = structuredClone(data);
+  if (cloned.focus_author) {
+    cloned.focus_author = {
+      ...cloned.focus_author,
+      avatar_url: safeSharedAvatar(cloned.focus_author.avatar_url),
+    };
+  }
+  cloned.top_authors_rich = cloned.top_authors_rich.map((a) => ({
+    ...a,
+    avatar_url: safeSharedAvatar(a.avatar_url),
+  }));
+  if (cloned.top_sidekick) {
+    cloned.top_sidekick = {
+      ...cloned.top_sidekick,
+      primary: {
+        ...cloned.top_sidekick.primary,
+        avatar_url: safeSharedAvatar(cloned.top_sidekick.primary.avatar_url),
+      },
+      partner: {
+        ...cloned.top_sidekick.partner,
+        avatar_url: safeSharedAvatar(cloned.top_sidekick.partner.avatar_url),
+      },
+    };
+  }
+  if (cloned.relation_graph) {
+    cloned.relation_graph = {
+      ...cloned.relation_graph,
+      nodes: cloned.relation_graph.nodes.map((n) => ({
+        ...n,
+        avatar_url: safeSharedAvatar(n.avatar_url),
+      })),
+    };
+  }
+  if (options.redactHighlights) {
+    cloned.highlights = { longest: null, first: null, last: null };
+    cloned.stats.longest_message = null;
+    cloned.stats.first_message = null;
+    cloned.stats.last_message = null;
+  }
+  if (options.redactWordsAndDomains) {
+    cloned.stats.top_words = [];
+    cloned.stats.top_domains = [];
+  }
+  return cloned;
+}
+
+function escapeJsonForScript(value: unknown): string {
+  return JSON.stringify(value)
+    .replace(/</g, "\\u003c")
+    .replace(/>/g, "\\u003e")
+    .replace(/&/g, "\\u0026")
+    .replace(/\u2028/g, "\\u2028")
+    .replace(/\u2029/g, "\\u2029");
+}
+
+  if (
+    req.method === "POST" &&
+    parts.length === 5 &&
+    parts[3] === "checkpoint" &&
+    parts[4] === "export-html"
+  ) {
+    if (!sameOrigin(req)) {
+      apiError(res, "cross-origin write rejected", 403);
+      return true;
+    }
+    let body: Record<string, unknown> = {};
+    try {
+      body = (await readJson(req)) as Record<string, unknown>;
+    } catch {
+      body = {};
+    }
+    const includeAllYears = body.includeAllYears !== false;
+    const topAuthorsLimit = asInt(body.topAuthorsLimit, 12, 0, 25);
+    const redactHighlights = Boolean(body.redactHighlights);
+    const redactWordsAndDomains = Boolean(body.redactWordsAndDomains);
+
+    await maybeResolveChannelNames(id, current);
+    const base = queryCheckpoint(id, {});
+    if (!base) {
+      apiError(res, "export index is not ready", 409);
+      return true;
+    }
+
+    const templatePath = join(DIST_SHARE_DIR, "share.html");
+    let templateHtml: string;
+    try {
+      templateHtml = await readFile(templatePath, "utf8");
+    } catch {
+      apiError(
+        res,
+        "share.html template not built; run npm run web:build",
+        500
+      );
+      return true;
+    }
+
+    const yearsToBuild: Array<number | null> = includeAllYears
+      ? [null, ...base.available_years]
+      : [base.year];
+    const facets = queryFacets(id);
+    const authors = (facets?.authors ?? []).slice(0, topAuthorsLimit);
+    const sanitizeOpts = { redactHighlights, redactWordsAndDomains };
+
+    const views: Record<string, CheckpointData> = {};
+    for (const yr of yearsToBuild) {
+      const whole = queryCheckpoint(id, { year: yr ?? undefined });
+      if (whole) {
+        views[`${yr ?? "all"}:*`] = sanitizeCheckpointForShare(
+          whole,
+          sanitizeOpts
+        );
+      }
+      for (const a of authors) {
+        const focused = queryCheckpoint(id, {
+          year: yr ?? undefined,
+          author: a.id,
+        });
+        if (focused && focused.stats.total > 0) {
+          views[`${yr ?? "all"}:${a.id}`] = sanitizeCheckpointForShare(
+            focused,
+            sanitizeOpts
+          );
+        }
+      }
+    }
+
+    const modeRaw =
+      typeof current.metadata?.mode === "string"
+        ? current.metadata.mode
+        : "server";
+    const mode =
+      modeRaw === "author" || modeRaw === "channel" || modeRaw === "server"
+        ? modeRaw
+        : "server";
+
+    const bundle = {
+      schema_version: 1,
+      meta: {
+        title: current.name,
+        mode,
+        exported_at: new Date().toISOString(),
+      },
+      default_year: base.year,
+      available_years: base.available_years,
+      authors: authors.map((a) => ({
+        id: a.id,
+        name: a.name,
+        count: a.count,
+      })),
+      views,
+    };
+
+    const safeJson = escapeJsonForScript(bundle);
+    const html = templateHtml.replace("__CHECKPOINT_BUNDLE_JSON__", () => safeJson);
+    const slug = current.name
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 40);
+
+    res.writeHead(200, {
+      "Content-Type": "text/html; charset=utf-8",
+      "Content-Disposition": `attachment; filename="checkpoint-${slug || "archive"}.html"`,
+      "Cache-Control": "no-store",
+    });
+    res.end(html);
     return true;
   }
 

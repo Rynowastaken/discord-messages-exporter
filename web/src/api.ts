@@ -186,6 +186,34 @@ export const api = {
       `/api/exports/${encodeURIComponent(id)}/checkpoint${qs ? `?${qs}` : ""}`
     );
   },
+  exportCheckpointHtml: async (
+    id: string,
+    options: {
+      includeAllYears?: boolean;
+      topAuthorsLimit?: number;
+      redactHighlights?: boolean;
+      redactWordsAndDomains?: boolean;
+    } = {}
+  ): Promise<Blob> => {
+    const response = await fetch(
+      `/api/exports/${encodeURIComponent(id)}/checkpoint/export-html`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(options),
+      }
+    );
+    if (!response.ok) {
+      const payload = (await response.json().catch(() => ({}))) as {
+        error?: string;
+      };
+      throw new ApiError(
+        payload.error || `HTTP ${response.status}`,
+        response.status
+      );
+    }
+    return response.blob();
+  },
   importExport: (file: File) =>
     request<{ export: ExportSummary }>(
       "/api/exports/import",

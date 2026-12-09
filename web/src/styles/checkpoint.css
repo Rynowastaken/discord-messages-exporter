@@ -1348,6 +1348,48 @@
   }
 }
 
+.cp-shared-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 16px 20px;
+  margin-bottom: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-tile);
+  background: var(--glass-bg, transparent);
+}
+
+.cp-shared-title h1 {
+  margin: 4px 0 0;
+  font-size: 1.3rem;
+  font-weight: 500;
+  color: var(--foreground);
+}
+
+.cp-html-export-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline);
+}
+
+.cp-html-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 12px;
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.cp-html-options label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+
 /* ----------------------------------------------------- Reduced motion -- */
 
 @media (prefers-reduced-motion: reduce) {

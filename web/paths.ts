@@ -40,6 +40,7 @@ export const DIST_DIR = configuredPath(
   ["DISCORD_MESSAGES_EXPORTER_DIST", "DISCORD_AUTHOR_EXPORT_DIST"],
   join(WEB_DIR, "dist")
 );
+export const DIST_SHARE_DIR = join(WEB_DIR, "dist-share");
 
 export const RUNS_DIR = configuredPath(
   ["DISCORD_MESSAGES_EXPORTER_RUNS", "DISCORD_AUTHOR_EXPORT_RUNS"],
