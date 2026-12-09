@@ -112,21 +112,49 @@ export class DiscordError extends Error {
   }
 }
 
-/** Evenly spacing requests, shared across all workers. */
+/** Evenly spacing requests, shared across all workers, with AIMD 429 backoff. */
 export class RateLimiter {
-  private readonly interval: number;
+  private readonly baseInterval: number;
+  private readonly maxInterval: number;
+  private interval: number;
   private next = 0;
   private started = false;
+  private lastPenaltyAt = -Infinity;
+  private successStreak = 0;
 
   constructor(rate: number) {
     if (rate <= 0) throw new Error("rate must be > 0");
-    this.interval = 1000 / rate;
+    this.baseInterval = 1000 / rate;
+    this.interval = this.baseInterval;
+    this.maxInterval = 1000 / Math.max(0.5, rate * 0.25);
+  }
+
+  get currentRate(): number {
+    return 1000 / this.interval;
   }
 
   pauseUntil(untilMs: number): void {
     if (!this.started || untilMs > this.next) {
       this.started = true;
       this.next = untilMs;
+    }
+  }
+
+  onRateLimit(retryAfterMs = 1000): void {
+    const now = performance.now();
+    if (now - this.lastPenaltyAt >= 1000) {
+      this.lastPenaltyAt = now;
+      this.successStreak = 0;
+      this.interval = Math.min(this.maxInterval, this.interval * 1.35);
+    }
+    this.pauseUntil(now + Math.min(Math.max(retryAfterMs, 250), 5000));
+  }
+
+  onSuccess(): void {
+    this.successStreak += 1;
+    if (this.successStreak >= 25 && this.interval > this.baseInterval) {
+      this.successStreak = 0;
+      this.interval = Math.max(this.baseInterval, this.interval * 0.9);
     }
   }
 
@@ -281,6 +309,7 @@ export class DiscordClient {
         }
         if (response.ok) {
           this.requests += 1;
+          this.limiter.onSuccess();
           return (await response.json()) as T;
         }
         const body = await response.text();
@@ -291,6 +320,7 @@ export class DiscordClient {
           const isGlobal =
             response.headers.get("x-ratelimit-global") === "true" ||
             this.isGlobalRateLimit(body);
+          this.limiter.onRateLimit(delayMs);
           if (isGlobal) {
             this.globalResetAt = Math.max(this.globalResetAt, until);
             this.limiter.pauseUntil(until);

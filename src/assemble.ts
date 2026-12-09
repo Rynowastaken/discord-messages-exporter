@@ -19,7 +19,6 @@ import {
   type FileHandle,
 } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { createInterface } from "node:readline";
 import { toSnowflake } from "./util.js";
 import type { SlimMessage } from "./schema.js";
 
@@ -226,7 +225,10 @@ export async function assembleLines(
   try {
     for await (const message of iterMessages(pagesDir, ranges)) {
       emit(message, result, state, authorId);
-      await writer.write(JSON.stringify(message) + "\n");
+      const line = JSON.stringify(message)
+        .replace(/\u2028/g, "\\u2028")
+        .replace(/\u2029/g, "\\u2029");
+      await writer.write(line + "\n");
     }
     await writer.flush();
   } catch (err) {
@@ -242,15 +244,40 @@ export async function assembleLines(
 }
 
 async function* readLines(path: string): AsyncGenerator<SlimMessage> {
-  const stream = createReadStream(path, { encoding: "utf8" });
-  const reader = createInterface({ input: stream, crlfDelay: Infinity });
+  // Split strictly on 0x0a (\n) at the byte level (never node:readline, which
+  // splits on U+2028/U+2029 inside JSON strings). 0x0a never appears inside
+  // multi-byte UTF-8 sequences.
+  const stream = createReadStream(path, { highWaterMark: 256 * 1024 });
+  let pending: Buffer[] = [];
+  const decodeLine = (buf: Buffer): SlimMessage | null => {
+    const end =
+      buf.length > 0 && buf[buf.length - 1] === 0x0d ? buf.length - 1 : buf.length;
+    const text = buf.subarray(0, end).toString("utf8").trim();
+    return text ? (JSON.parse(text) as SlimMessage) : null;
+  };
   try {
-    for await (const line of reader) {
-      const text = line.trim();
-      if (text) yield JSON.parse(text) as SlimMessage;
+    for await (const rawChunk of stream) {
+      const chunk = rawChunk as Buffer;
+      let start = 0;
+      for (;;) {
+        const nl = chunk.indexOf(0x0a, start);
+        if (nl === -1) break;
+        const slice = chunk.subarray(start, nl);
+        const lineBuf = pending.length ? Buffer.concat([...pending, slice]) : slice;
+        pending = [];
+        const parsed = decodeLine(lineBuf);
+        if (parsed) yield parsed;
+        start = nl + 1;
+      }
+      if (start < chunk.length) {
+        pending.push(Buffer.from(chunk.subarray(start)));
+      }
+    }
+    if (pending.length) {
+      const parsed = decodeLine(Buffer.concat(pending));
+      if (parsed) yield parsed;
     }
   } finally {
-    reader.close();
     stream.destroy();
   }
 }

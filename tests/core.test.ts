@@ -293,6 +293,27 @@ describe("assemble", () => {
     }
   });
 
+  test("mergeLines handles raw U+2028 and U+2029 in JSONL lines", async () => {
+    const dir = await tempDir();
+    try {
+      const jsonlPath = join(dir, "messages.jsonl");
+      // Simulate pre-existing JSONL written with raw JSON.stringify (unescaped U+2028/U+2029).
+      const rawLine1 = `{"id":"1","author":{"id":"a"},"timestamp":"2026-01-01T00:00:00Z","content":"hello\u2028world\u2029!"}`;
+      const rawLine2 = `{"id":"2","author":{"id":"a"},"timestamp":"2026-01-01T00:00:01Z","content":"ok"}`;
+      await writeFile(jsonlPath, rawLine1 + "\n" + rawLine2 + "\r\n", "utf8");
+      const out = join(dir, "merged.json");
+      const result = await mergeLines([jsonlPath], out, { mode: "server" });
+      assert.equal(result.total, 2);
+      const document = JSON.parse(await readFile(out, "utf8")) as {
+        messages: Array<{ id: string; content: string }>;
+      };
+      assert.equal(document.messages[0].content, "hello\u2028world\u2029!");
+      assert.equal(document.messages[1].id, "2");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   test("empty workdir raises", async () => {
     const workdir = await tempDir();
     try {

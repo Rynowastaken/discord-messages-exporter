@@ -25,7 +25,7 @@ const LABELS: Record<JobStatus, string> = {
   empty: "empty",
 };
 
-function perMinute(samples?: ThroughputSample[]): ThroughputPoint[] {
+export function perMinute(samples?: ThroughputSample[]): ThroughputPoint[] {
   if (!samples?.length) return [];
   const buckets = new Map<number, number>();
   for (const sample of samples) {
@@ -34,9 +34,16 @@ function perMinute(samples?: ThroughputSample[]): ThroughputPoint[] {
   }
   const minutes = [...buckets.keys()].sort((a, b) => a - b);
   const points: ThroughputPoint[] = [];
-  let previous = 0;
-  for (const minute of minutes) {
+  // If earlier minutes were trimmed (minutes[0] > 0), use the first surviving
+  // minute's cumulative count as the baseline instead of 0.
+  let previous = minutes[0] > 0 ? (buckets.get(minutes[0]) ?? 0) : 0;
+  for (let i = 0; i < minutes.length; i += 1) {
+    const minute = minutes[i];
     const cumulative = buckets.get(minute) ?? 0;
+    if (i === 0 && minutes[0] > 0) {
+      previous = cumulative;
+      continue;
+    }
     points.push({ minute, pages: Math.max(0, cumulative - previous) });
     previous = cumulative;
   }

@@ -502,7 +502,19 @@ export class Job {
     if (!last || rounded - last.t >= 1) {
       this.throughput.push({ t: rounded, pages });
       if (this.throughput.length > 900) {
-        this.throughput = this.throughput.slice(-900);
+        // Keep 1-second resolution for the most recent 600 samples and one
+        // end-of-minute sample for every earlier minute so perMinute() never
+        // loses prior cumulative baselines on long exports.
+        const splitAt = this.throughput.length - 600;
+        const byMinute = new Map<number, ThroughputSample>();
+        for (let i = 0; i < splitAt; i += 1) {
+          const sample = this.throughput[i];
+          byMinute.set(Math.floor(sample.t / 60), sample);
+        }
+        this.throughput = [
+          ...byMinute.values(),
+          ...this.throughput.slice(splitAt),
+        ];
       }
     }
   }
@@ -788,6 +800,36 @@ export class Job {
     const requested = BigInt(this.config.ranges);
     const wanted = span < requested ? span : requested;
     return Number(wanted < 1n ? 1n : wanted);
+  }
+
+  /** Scale per-channel ranges in server mode unless a prior crawl.json exists. */
+  private async serverRangeCount(
+    channelId: string,
+    loId: bigint,
+    hiId: bigint,
+    channelCount: number
+  ): Promise<number> {
+    const base = this.rangeCount(loId, hiId);
+    try {
+      const manifestRaw = await readFile(
+        join(this.channelWorkdir(channelId), "crawl.json"),
+        "utf8"
+      );
+      const manifest = JSON.parse(manifestRaw) as { ranges?: number };
+      if (typeof manifest.ranges === "number" && manifest.ranges > 0) {
+        return manifest.ranges;
+      }
+    } catch {
+      // No prior crawl.json — size ranges from span and channel count.
+    }
+    const spanMs = Number((hiId - loId) >> 22n);
+    const days = Math.max(1, spanMs / 86_400_000);
+    const bySpan = Math.max(4, Math.ceil(days / 3));
+    const perChannelCap =
+      channelCount >= 25
+        ? Math.max(16, Math.ceil(2400 / channelCount))
+        : base;
+    return Math.max(1, Math.min(base, bySpan, perChannelCap));
   }
 
   private async attachChannel(client: DiscordClient): Promise<DiscordChannel> {
@@ -1156,7 +1198,12 @@ export class Job {
       const loId =
         sinceId !== null && sinceId > channelId ? sinceId : channelId;
       if (untilId <= loId) continue;
-      const rangeCount = this.rangeCount(loId, untilId);
+      const rangeCount = await this.serverRangeCount(
+        channel.id,
+        loId,
+        untilId,
+        channels.length
+      );
       const ranges = splitRanges(loId, untilId, rangeCount).length;
       if (!ranges) continue;
       plans.push({
@@ -1186,6 +1233,9 @@ export class Job {
       scanned: 0,
     }));
     this.plannedRanges = plans.reduce((sum, plan) => sum + plan.ranges, 0);
+    console.log(
+      `[job ${this.id}] planned ${plans.length} channels · ${this.plannedRanges} ranges`
+    );
     this.finalChannels = new Set();
     this.runStarted = performance.now();
     const initial = await this.computeMulti();
@@ -1259,6 +1309,9 @@ export class Job {
         failures.push(`#${channel.name}: no assembly result`);
       }
       this.errors = failures.slice(0, 20);
+      console.log(
+        `[job ${this.id}] #${channel.name}: ${channel.status} · ${channel.matched} matched · ${channel.pages} pages`
+      );
       await this.refreshMulti();
     }
 
@@ -1304,7 +1357,16 @@ export class Job {
         channels: plans.length,
       },
     };
+    console.log(
+      `[job ${this.id}] merging ${outputs.length} channel stream(s)` +
+        (client.rateLimited > 0
+          ? ` (rate-limited ${client.rateLimited} times)`
+          : "")
+    );
     const result = await mergeLines(outputs, this.outPath, metadata);
+    console.log(
+      `[job ${this.id}] merged ${result.total} messages (${result.sizeBytes} bytes)`
+    );
     this.recordAssembly(result);
     await this.refreshMulti();
     if (!(await this.archiveAttachments())) return;

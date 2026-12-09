@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { DiscordClient } from "../src/api.js";
+import { DiscordClient, RateLimiter } from "../src/api.js";
 
 test("bot requests identify the application and authenticate as a bot", async (t) => {
   const requests: Array<{ url: string; headers: Headers }> = [];
@@ -39,4 +39,17 @@ test("an explicit user agent overrides the bot default", async (t) => {
     isBot: true,
     userAgent: "CustomClient/1.0",
   }).me();
+});
+
+test("RateLimiter backs off on 429 and recovers after sustained successes", () => {
+  const limiter = new RateLimiter(10);
+  assert.equal(limiter.currentRate, 10);
+  limiter.onRateLimit(500);
+  assert.ok(limiter.currentRate < 10);
+  const backedOff = limiter.currentRate;
+  for (let i = 0; i < 25; i += 1) {
+    limiter.onSuccess();
+  }
+  assert.ok(limiter.currentRate > backedOff);
+  assert.ok(limiter.currentRate <= 10);
 });
