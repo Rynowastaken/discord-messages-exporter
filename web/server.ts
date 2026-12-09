@@ -407,6 +407,7 @@ export class Job {
   private plannedRanges = 0;
   private runStartPages = 0;
   private runStarted = 0;
+  private throughputCompactAt = 900;
   private finalChannels = new Set<string>();
   private rangesRefreshing = false;
   private multiRefreshing = false;
@@ -501,7 +502,7 @@ export class Job {
     const last = this.throughput[this.throughput.length - 1];
     if (!last || rounded - last.t >= 1) {
       this.throughput.push({ t: rounded, pages });
-      if (this.throughput.length > 900) {
+      if (this.throughput.length > this.throughputCompactAt) {
         // Keep 1-second resolution for the most recent 600 samples and one
         // end-of-minute sample for every earlier minute so perMinute() never
         // loses prior cumulative baselines on long exports.
@@ -515,6 +516,7 @@ export class Job {
           ...byMinute.values(),
           ...this.throughput.slice(splitAt),
         ];
+        this.throughputCompactAt = this.throughput.length + 300;
       }
     }
   }
@@ -634,7 +636,10 @@ export class Job {
     try {
       const snapshot = await this.computeMulti();
       this.stats = snapshot;
-      this.pushThroughput(snapshot.elapsed, snapshot.pages);
+      this.pushThroughput(
+        snapshot.elapsed,
+        Math.max(0, snapshot.pages - this.runStartPages)
+      );
     } finally {
       this.multiRefreshing = false;
     }
@@ -714,6 +719,8 @@ export class Job {
     this.saveError = null;
     this.finishedAt = null;
     this.throughput = [];
+    this.throughputCompactAt = 900;
+    console.log(`[job ${this.id}] resuming · ${this.label()}`);
     this.start();
     return true;
   }
@@ -816,8 +823,12 @@ export class Job {
         "utf8"
       );
       const manifest = JSON.parse(manifestRaw) as { ranges?: number };
-      if (typeof manifest.ranges === "number" && manifest.ranges > 0) {
-        return manifest.ranges;
+      if (
+        Number.isInteger(manifest.ranges) &&
+        manifest.ranges! > 0 &&
+        manifest.ranges! <= 1000
+      ) {
+        return manifest.ranges!;
       }
     } catch {
       // No prior crawl.json — size ranges from span and channel count.
@@ -1276,12 +1287,12 @@ export class Job {
         report = await crawler.run();
       } catch (err) {
         // One channel must not sink the run.
+        const detail = err instanceof Error ? err.message : String(err);
         channel.status = "failed";
-        failures.push(
-          `#${channel.name}: ${err instanceof Error ? err.message : err}`
-        );
+        failures.push(`#${channel.name}: ${detail}`);
         this.errors = failures.slice(0, 20);
         this.finalChannels.add(channel.id);
+        console.error(`[job ${this.id}] #${channel.name}: failed · ${detail}`);
         await this.refreshMulti();
         continue;
       }

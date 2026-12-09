@@ -225,9 +225,13 @@ export async function assembleLines(
   try {
     for await (const message of iterMessages(pagesDir, ranges)) {
       emit(message, result, state, authorId);
-      const line = JSON.stringify(message)
-        .replace(/\u2028/g, "\\u2028")
-        .replace(/\u2029/g, "\\u2029");
+      const serialized = JSON.stringify(message);
+      const line =
+        serialized.includes("\u2028") || serialized.includes("\u2029")
+          ? serialized.replace(/[\u2028\u2029]/g, (ch) =>
+              ch === "\u2028" ? "\\u2028" : "\\u2029"
+            )
+          : serialized;
       await writer.write(line + "\n");
     }
     await writer.flush();

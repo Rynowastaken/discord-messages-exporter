@@ -126,7 +126,10 @@ export class RateLimiter {
     if (rate <= 0) throw new Error("rate must be > 0");
     this.baseInterval = 1000 / rate;
     this.interval = this.baseInterval;
-    this.maxInterval = 1000 / Math.max(0.5, rate * 0.25);
+    this.maxInterval = Math.max(
+      this.baseInterval,
+      1000 / Math.max(0.5, rate * 0.25)
+    );
   }
 
   get currentRate(): number {
@@ -261,11 +264,17 @@ export class DiscordClient {
     const remaining = Number(remainingRaw);
     const resetAfterSec = Number(resetAfterRaw);
     if (!Number.isFinite(remaining) || !Number.isFinite(resetAfterSec)) return;
+    const now = performance.now();
+    const resetAt = now + resetAfterSec * 1000 + 50;
     this.routeToBucket.set(routeKey, bucketId);
-    this.buckets.set(bucketId, {
-      remaining,
-      resetAt: performance.now() + resetAfterSec * 1000 + 50,
-    });
+    const existing = this.buckets.get(bucketId);
+    if (existing && existing.remaining <= 0 && existing.resetAt > now) {
+      if (remaining <= 0 && resetAt > existing.resetAt) {
+        this.buckets.set(bucketId, { remaining: 0, resetAt });
+      }
+      return;
+    }
+    this.buckets.set(bucketId, { remaining, resetAt });
   }
 
   async get<T>(
@@ -302,6 +311,7 @@ export class DiscordClient {
         this.updateBucketHeaders(routeKey, response.headers);
         if (response.status === 202) {
           // Discord returns 202 while building a channel/guild search index.
+          lastError = "HTTP 202";
           const body = await response.text();
           const delayMs = this.retryAfter(body, response.headers, attempt) * 1000;
           await sleep(delayMs, externalSignal);
@@ -315,6 +325,7 @@ export class DiscordClient {
         const body = await response.text();
         if (response.status === 429) {
           this.rateLimited += 1;
+          lastError = "HTTP 429";
           const delayMs = this.retryAfter(body, response.headers, attempt) * 1000;
           const until = performance.now() + delayMs;
           const isGlobal =
@@ -330,7 +341,11 @@ export class DiscordClient {
               this.routeToBucket.get(routeKey) ??
               routeKey;
             this.routeToBucket.set(routeKey, bucketId);
-            this.buckets.set(bucketId, { remaining: 0, resetAt: until });
+            const existing = this.buckets.get(bucketId);
+            this.buckets.set(bucketId, {
+              remaining: 0,
+              resetAt: Math.max(existing?.resetAt ?? 0, until),
+            });
           }
           await sleep(delayMs, externalSignal);
           continue;

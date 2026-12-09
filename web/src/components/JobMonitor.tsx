@@ -34,16 +34,9 @@ export function perMinute(samples?: ThroughputSample[]): ThroughputPoint[] {
   }
   const minutes = [...buckets.keys()].sort((a, b) => a - b);
   const points: ThroughputPoint[] = [];
-  // If earlier minutes were trimmed (minutes[0] > 0), use the first surviving
-  // minute's cumulative count as the baseline instead of 0.
-  let previous = minutes[0] > 0 ? (buckets.get(minutes[0]) ?? 0) : 0;
-  for (let i = 0; i < minutes.length; i += 1) {
-    const minute = minutes[i];
+  let previous = 0;
+  for (const minute of minutes) {
     const cumulative = buckets.get(minute) ?? 0;
-    if (i === 0 && minutes[0] > 0) {
-      previous = cumulative;
-      continue;
-    }
     points.push({ minute, pages: Math.max(0, cumulative - previous) });
     previous = cumulative;
   }
@@ -104,7 +97,13 @@ export default function JobMonitor({
   const points = perMinute(job.throughput);
   const peak = points.reduce((max, point) => Math.max(max, point.pages), 0);
   const elapsed = Number(stats.elapsed) || 0;
-  const avg = elapsed ? (Number(stats.pages) || 0) / (elapsed / 60) : 0;
+  const pps = Number(stats.pages_per_second);
+  const avg =
+    Number.isFinite(pps) && pps > 0
+      ? pps * 60
+      : elapsed
+        ? (Number(stats.pages) || 0) / (elapsed / 60)
+        : 0;
   const liveRun: ChartRun = {
     id: job.id,
     tint: "primary",
