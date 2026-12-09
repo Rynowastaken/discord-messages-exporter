@@ -1,12 +1,6 @@
+import { isActive } from "../api";
 import { fmt, shortDate } from "../lib/format";
-import type { Job, JobStatus } from "../types";
-
-const ACTIVE = new Set<JobStatus>([
-  "queued",
-  "resolving",
-  "running",
-  "stopping",
-]);
+import type { Job } from "../types";
 
 interface JobListProps {
   jobs: Job[];
@@ -24,7 +18,7 @@ export default function JobList({ jobs, selectedId, onSelect }: JobListProps) {
       {jobs.slice(0, 8).map((job) => {
         const stats = job.stats ?? {};
         const config = job.config;
-        const active = ACTIVE.has(job.status);
+        const active = isActive(job.status);
         const mode = job.mode ?? config.mode ?? "author";
         const username = job.author?.username ?? config.author;
         const label =

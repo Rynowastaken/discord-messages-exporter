@@ -6,7 +6,7 @@
  * DISCORD_TOKEN or a hidden prompt and is never written to disk.
  */
 import { spawn } from "node:child_process";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
@@ -149,10 +149,11 @@ class LiveStatus {
 
   update(lines: string[]): void {
     if (this.drawn) process.stdout.write(`\x1b[${this.drawn}A`);
-    for (const line of lines) {
-      process.stdout.write(`\x1b[2K${line}\n`);
+    const total = Math.max(lines.length, this.drawn);
+    for (let i = 0; i < total; i += 1) {
+      process.stdout.write(`\x1b[2K${lines[i] ?? ""}\n`);
     }
-    this.drawn = lines.length;
+    this.drawn = total;
   }
 
   finish(): void {
@@ -190,11 +191,13 @@ export class Launcher {
   private async saveSettings(): Promise<void> {
     try {
       await mkdir(dirname(SETTINGS_PATH), { recursive: true });
+      const tmpPath = `${SETTINGS_PATH}.tmp`;
       await writeFile(
-        SETTINGS_PATH,
+        tmpPath,
         JSON.stringify(this.settings, null, 2),
         "utf8"
       );
+      await rename(tmpPath, SETTINGS_PATH);
     } catch {
       // Ignore a failed settings write.
     }
@@ -362,9 +365,15 @@ export class Launcher {
     const parsedWorkers = Number.parseInt(workers, 10);
     const parsedRate = Number.parseFloat(rate);
     const parsedRanges = Number.parseInt(ranges, 10);
-    if (Number.isFinite(parsedWorkers)) settings.workers = parsedWorkers;
-    if (Number.isFinite(parsedRate)) settings.rate = parsedRate;
-    if (Number.isFinite(parsedRanges)) settings.ranges = parsedRanges;
+    if (Number.isInteger(parsedWorkers) && parsedWorkers >= 1) {
+      settings.workers = parsedWorkers;
+    }
+    if (Number.isFinite(parsedRate) && parsedRate > 0) {
+      settings.rate = parsedRate;
+    }
+    if (Number.isInteger(parsedRanges) && parsedRanges >= 1) {
+      settings.ranges = parsedRanges;
+    }
     await this.saveSettings();
     console.log(`\n  ${GREEN}saved${RESET} to ${SETTINGS_PATH}`);
   }
@@ -497,28 +506,30 @@ export class Launcher {
       interrupted = true;
       stopSignal.set();
     };
+    const started = performance.now();
     process.on("SIGINT", onSigint);
-    const running = crawler
-      .run()
-      .then((value) => {
-        outcome.report = value;
-      })
-      .catch((err) => {
-        outcome.error = err;
-      })
-      .finally(() => {
-        settled = true;
-      });
+    try {
+      const running = crawler
+        .run()
+        .then((value) => {
+          outcome.report = value;
+        })
+        .catch((err) => {
+          outcome.error = err;
+        })
+        .finally(() => {
+          settled = true;
+        });
 
-    while (!settled) {
-      this.status.update(
-        this.statusLines(latest, total, performance.now())
-      );
-      await new Promise((resolveValue) => setTimeout(resolveValue, 400));
+      while (!settled) {
+        this.status.update(this.statusLines(latest, total, started));
+        await new Promise((resolveValue) => setTimeout(resolveValue, 400));
+      }
+      await running;
+    } finally {
+      process.off("SIGINT", onSigint);
+      this.status.finish();
     }
-    await running;
-    process.off("SIGINT", onSigint);
-    this.status.finish();
 
     if (outcome.error) {
       console.log(
@@ -620,8 +631,9 @@ export class Launcher {
   }
 
   private async openOutput(): Promise<void> {
-    const target = resolve(this.settings.out || ".");
-    const folder = dirname(target);
+    const folder = this.settings.out
+      ? dirname(resolve(this.settings.out))
+      : resolve(".");
     this.header("output folder");
     console.log(`  ${folder}`);
     try {

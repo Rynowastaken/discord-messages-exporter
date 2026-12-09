@@ -57,21 +57,6 @@ function clientFor(options: CommonOptions): DiscordClient {
 
 class UsageError extends Error {}
 
-async function guildIdFor(
-  client: DiscordClient,
-  channelId: string,
-  explicit?: string
-): Promise<string> {
-  if (explicit) return explicit;
-  const channel = await client.channel(channelId);
-  if (!channel.guild_id) {
-    throw new UsageError(
-      `channel ${channelId} has no guild; pass --guild`
-    );
-  }
-  return String(channel.guild_id);
-}
-
 function printStats(stats: CrawlStats): void {
   const rate = stats.pagesPerSecond;
   process.stderr.write(
@@ -84,14 +69,17 @@ function printStats(stats: CrawlStats): void {
 
 export async function cmdInfo(options: CommonOptions): Promise<number> {
   const client = clientFor(options);
-  const guildId = await guildIdFor(client, options.channel, options.guild);
+  const channel = await client.channel(options.channel);
+  const guildId = options.guild ?? (channel.guild_id ? String(channel.guild_id) : null);
+  if (!guildId) {
+    throw new UsageError(`channel ${options.channel} has no guild; pass --guild`);
+  }
   const info = await discoverAuthor(
     client,
     guildId,
     options.channel,
     options.author
   );
-  const channel = await client.channel(options.channel);
   console.log(`channel : ${channel.name ?? ""} (${options.channel})`);
   console.log(`author  : ${options.author}`);
   console.log(`messages: ${info.totalResults}`);
@@ -109,9 +97,12 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
   const client = clientFor(options);
   const channelId = options.channel;
   const authorId = options.author;
-  const guildId = await guildIdFor(client, channelId, options.guild);
-
   const channel = await client.channel(channelId);
+  const guildId = options.guild ?? (channel.guild_id ? String(channel.guild_id) : null);
+  if (!guildId) {
+    throw new UsageError(`channel ${channelId} has no guild; pass --guild`);
+  }
+
   let guildName: string | null = null;
   try {
     const guild = await client.guild(guildId);
@@ -141,6 +132,9 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
   const hiId = options.until
     ? snowflakeAt(parseDate(options.until))
     : snowflakeAt(new Date());
+  if (hiId <= loId) {
+    throw new UsageError("--until must be later than --since");
+  }
 
   const workdir = options.work ?? `./crawl_${channelId}_${authorId}`;
   const outPath = options.out ?? `messages_${authorId}.json`;
@@ -175,8 +169,23 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
   const crawler = new Crawler(config, client, {
     progress: printStats,
   });
-  const report = await crawler.run();
+  const onSigint = () => {
+    crawler.stopSignal.set();
+  };
+  process.on("SIGINT", onSigint);
+  let report;
+  try {
+    report = await crawler.run();
+  } finally {
+    process.off("SIGINT", onSigint);
+  }
   process.stderr.write("\n");
+  if (crawler.stopSignal.isSet()) {
+    process.stderr.write(
+      `interrupted; re-run the same command to resume from ${workdir}\n`
+    );
+    return 130;
+  }
 
   const stats = report.stats;
   if (stats.errors.length) {
@@ -271,8 +280,8 @@ function numberOption(
 ): number {
   if (value === undefined) return fallback;
   const parsed = Number(value);
-  if (!Number.isFinite(parsed)) {
-    throw new UsageError(`${label} must be a number`);
+  if (!Number.isFinite(parsed) || parsed <= 0) {
+    throw new UsageError(`${label} must be a positive number`);
   }
   return parsed;
 }

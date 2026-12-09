@@ -1,4 +1,5 @@
 import { Download, Play, Square } from "lucide-react";
+import { isActive } from "../api";
 import RangeMap from "../charts/RangeMap";
 import ThroughputChart from "../charts/ThroughputChart";
 import { bytes, duration, fmt, shortDate } from "../lib/format";
@@ -10,12 +11,6 @@ import type {
   ThroughputSample,
 } from "../types";
 
-const ACTIVE = new Set<JobStatus>([
-  "queued",
-  "resolving",
-  "running",
-  "stopping",
-]);
 const RESUMABLE = new Set<JobStatus>(["stopped", "partial", "failed"]);
 
 const LABELS: Record<JobStatus, string> = {
@@ -77,7 +72,7 @@ export default function JobMonitor({
   const stats = job.stats ?? {};
   const config = job.config;
   const mode = job.mode ?? config.mode ?? "author";
-  const active = ACTIVE.has(job.status);
+  const active = isActive(job.status);
   const resumable = RESUMABLE.has(job.status);
   const total =
     stats.ranges_total || (mode === "server" ? 0 : config.ranges || 0);

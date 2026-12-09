@@ -202,7 +202,7 @@ pub fn run() {
             wait_for_server(port);
 
             let url = format!("http://127.0.0.1:{port}");
-            WebviewWindowBuilder::new(
+            let window = WebviewWindowBuilder::new(
                 app,
                 "main",
                 WebviewUrl::External(url.parse()?),
@@ -210,8 +210,12 @@ pub fn run() {
             .title("Discord Messages Exporter")
             .theme(Some(tauri::Theme::Dark))
             .inner_size(1440.0, 900.0)
-            .min_inner_size(900.0, 600.0)
-            .build()?;
+            .min_inner_size(900.0, 600.0);
+            // Windows and Linux draw the console's own title bar. macOS
+            // keeps its native traffic lights.
+            #[cfg(not(target_os = "macos"))]
+            let window = window.decorations(false);
+            window.build()?;
             Ok(())
         })
         .build(tauri::generate_context!())

@@ -55,9 +55,11 @@ export interface SlimMessage {
   reactions: Array<{
     emoji: string | null | undefined;
     emoji_id: string | null | undefined;
+    animated?: boolean;
     count: number | undefined;
   }>;
   message_reference: unknown;
+  message_snapshots?: unknown[];
   referenced_message: {
     id: string | undefined;
     author: SlimUser | null;
@@ -71,6 +73,12 @@ function avatarUrl(user: DiscordUser): string | null {
   if (user.avatar) {
     const extension = user.avatar.startsWith("a_") ? "gif" : "png";
     return `https://cdn.discordapp.com/avatars/${user.id}/${user.avatar}.${extension}?size=128`;
+  }
+  if (user.discriminator && user.discriminator !== "0") {
+    const parsed = Number(user.discriminator);
+    if (Number.isInteger(parsed) && parsed >= 0) {
+      return `https://cdn.discordapp.com/embed/avatars/${parsed % 5}.png`;
+    }
   }
   try {
     const index = Number((BigInt(user.id) >> 22n) % 6n);
@@ -140,9 +148,13 @@ export function slimMessage(
     reactions: (message.reactions ?? []).map((reaction) => ({
       emoji: reaction.emoji?.name,
       emoji_id: reaction.emoji?.id,
+      ...(reaction.emoji?.animated ? { animated: true } : {}),
       count: reaction.count,
     })),
     message_reference: message.message_reference,
+    ...(message.message_snapshots?.length
+      ? { message_snapshots: message.message_snapshots }
+      : {}),
     referenced_message: reference
       ? {
           id: reference.id,

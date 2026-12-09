@@ -306,32 +306,46 @@ export default function InsightsPage({ exportId }: InsightsPageProps) {
       <ExportHeader item={item} active="insights" />
 
       <section className="explorer-toolbar" aria-label="Insights filters">
-        <label className="search-field">
-          <Search size={17} strokeWidth={1.5} aria-hidden="true" />
-          <span className="sr-only">Search message text</span>
-          <input
-            ref={searchRef}
-            type="search"
-            value={search}
-            placeholder="Search message text…"
-            onChange={(event) => {
-              setSearch(event.target.value);
-              setScope("filtered");
-            }}
-          />
-          {search ? (
-            <button
-              type="button"
-              className="search-clear"
-              aria-label="Clear search"
-              onClick={() => setSearch("")}
-            >
-              <X size={14} strokeWidth={1.5} />
-            </button>
-          ) : (
-            <kbd className="search-key">/</kbd>
-          )}
-        </label>
+        <div className="field filter-search">
+          <label className="field-label" htmlFor="insightSearch">
+            Search
+          </label>
+          <div className="search-field">
+            <Search size={17} strokeWidth={1.5} aria-hidden="true" />
+            <input
+              id="insightSearch"
+              ref={searchRef}
+              type="search"
+              value={search}
+              placeholder="Search message text…"
+              onChange={(event) => {
+                setSearch(event.target.value);
+                setScope("filtered");
+              }}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  if (search) setSearch("");
+                  else event.currentTarget.blur();
+                }
+              }}
+            />
+            {search ? (
+              <button
+                type="button"
+                className="search-clear"
+                aria-label="Clear search"
+                onClick={() => {
+                  setSearch("");
+                  searchRef.current?.focus();
+                }}
+              >
+                <X size={14} strokeWidth={1.5} />
+              </button>
+            ) : (
+              <kbd className="search-key" aria-hidden="true">/</kbd>
+            )}
+          </div>
+        </div>
 
         <SelectMenu
           id="insightAuthorFilter"

@@ -32,119 +32,140 @@ export async function scanExportFile(
   let currentKey: string | null = null;
   let inMessages = false;
   let sawMessages = false;
-  let capture: string | null = null;
+  let captureParts: string[] | null = null;
   let captureBase = 0;
   let captureKind: "metadata" | "message" | null = null;
 
-  const feed = (char: string): void => {
-    if (capture !== null) {
-      capture += char;
-      if (inString) {
-        if (escaped) escaped = false;
-        else if (char === "\\") escaped = true;
-        else if (char === '"') inString = false;
-        return;
-      }
-      if (char === '"') {
-        inString = true;
-        return;
-      }
-      if (char === "{" || char === "[") {
-        depth += 1;
-        return;
-      }
-      if (char === "}" || char === "]") {
-        depth -= 1;
-        if (depth === captureBase) {
-          const value = capture;
-          const kind = captureKind;
-          capture = null;
-          captureKind = null;
-          if (kind === "metadata") {
-            callbacks.onMetadata(JSON.parse(value) as Record<string, unknown>);
-          } else if (kind === "message") {
-            callbacks.onMessage(
-              JSON.parse(value) as Record<string, unknown>,
-              messages
-            );
-            messages += 1;
+  const QUOTE = 34;      // "
+  const BACKSLASH = 92;  // \
+  const LBRACE = 123;    // {
+  const RBRACE = 125;    // }
+  const LBRACKET = 91;   // [
+  const RBRACKET = 93;   // ]
+  const COMMA = 44;      // ,
+
+  try {
+    for await (const chunk of stream as AsyncIterable<string>) {
+      if (callbacks.signal?.aborted) throw new Error("indexing cancelled");
+      bytes += Buffer.byteLength(chunk);
+      let sliceStart = captureParts !== null ? 0 : -1;
+
+      for (let i = 0; i < chunk.length; i += 1) {
+        const code = chunk.charCodeAt(i);
+        if (captureParts !== null) {
+          if (inString) {
+            if (escaped) escaped = false;
+            else if (code === BACKSLASH) escaped = true;
+            else if (code === QUOTE) inString = false;
+            continue;
           }
+          if (code === QUOTE) {
+            inString = true;
+            continue;
+          }
+          if (code === LBRACE || code === LBRACKET) {
+            depth += 1;
+            continue;
+          }
+          if (code === RBRACE || code === RBRACKET) {
+            depth -= 1;
+            if (depth === captureBase) {
+              captureParts.push(chunk.slice(sliceStart, i + 1));
+              const value =
+                captureParts.length === 1
+                  ? captureParts[0]
+                  : captureParts.join("");
+              const kind = captureKind;
+              captureParts = null;
+              captureKind = null;
+              sliceStart = -1;
+              if (kind === "metadata") {
+                callbacks.onMetadata(JSON.parse(value) as Record<string, unknown>);
+              } else if (kind === "message") {
+                callbacks.onMessage(
+                  JSON.parse(value) as Record<string, unknown>,
+                  messages
+                );
+                messages += 1;
+              }
+            }
+          }
+          continue;
+        }
+
+        if (inString) {
+          if (keyCapture !== null) keyCapture += chunk[i];
+          if (escaped) escaped = false;
+          else if (code === BACKSLASH) escaped = true;
+          else if (code === QUOTE) {
+            inString = false;
+            if (keyCapture !== null) {
+              currentKey = JSON.parse(keyCapture) as string;
+              keyCapture = null;
+              expectingKey = false;
+            }
+          }
+          continue;
+        }
+
+        if (code === QUOTE) {
+          inString = true;
+          if (depth === 1 && expectingKey) keyCapture = '"';
+          continue;
+        }
+        if (code === LBRACE || code === LBRACKET) {
+          if (!rootStarted && depth === 0 && code === LBRACE) {
+            rootStarted = true;
+            depth = 1;
+            expectingKey = true;
+            continue;
+          }
+          if (depth === 1 && currentKey === "export_metadata" && code === LBRACE) {
+            captureParts = [];
+            sliceStart = i;
+            captureBase = 1;
+            captureKind = "metadata";
+            depth = 2;
+            continue;
+          }
+          if (inMessages && depth === 2 && code === LBRACE) {
+            captureParts = [];
+            sliceStart = i;
+            captureBase = 2;
+            captureKind = "message";
+            depth = 3;
+            continue;
+          }
+          if (depth === 1 && currentKey === "messages" && code === LBRACKET) {
+            inMessages = true;
+            sawMessages = true;
+            depth = 2;
+            continue;
+          }
+          depth += 1;
+          continue;
+        }
+        if (code === RBRACE || code === RBRACKET) {
+          depth -= 1;
+          if (inMessages && depth === 1 && code === RBRACKET) {
+            inMessages = false;
+            currentKey = null;
+          }
+          continue;
+        }
+        if (code === COMMA && depth === 1) {
+          expectingKey = true;
+          currentKey = null;
         }
       }
-      return;
-    }
 
-    if (inString) {
-      if (keyCapture !== null) keyCapture += char;
-      if (escaped) escaped = false;
-      else if (char === "\\") escaped = true;
-      else if (char === '"') {
-        inString = false;
-        if (keyCapture !== null) {
-          currentKey = JSON.parse(keyCapture) as string;
-          keyCapture = null;
-          expectingKey = false;
-        }
+      if (captureParts !== null && sliceStart >= 0 && sliceStart < chunk.length) {
+        captureParts.push(chunk.slice(sliceStart));
       }
-      return;
+      callbacks.onProgress?.(bytes, messages);
     }
-
-    if (char === '"') {
-      inString = true;
-      if (depth === 1 && expectingKey) keyCapture = '"';
-      return;
-    }
-    if (char === "{" || char === "[") {
-      if (!rootStarted && depth === 0 && char === "{") {
-        rootStarted = true;
-        depth = 1;
-        expectingKey = true;
-        return;
-      }
-      if (depth === 1 && currentKey === "export_metadata" && char === "{") {
-        capture = "{";
-        captureBase = 1;
-        captureKind = "metadata";
-        depth = 2;
-        return;
-      }
-      if (inMessages && depth === 2 && char === "{") {
-        capture = "{";
-        captureBase = 2;
-        captureKind = "message";
-        depth = 3;
-        return;
-      }
-      if (depth === 1 && currentKey === "messages" && char === "[") {
-        inMessages = true;
-        sawMessages = true;
-        depth = 2;
-        return;
-      }
-      depth += 1;
-      return;
-    }
-    if (char === "}" || char === "]") {
-      depth -= 1;
-      if (inMessages && depth === 1 && char === "]") {
-        inMessages = false;
-        currentKey = null;
-      }
-      return;
-    }
-    if (char === "," && depth === 1) {
-      expectingKey = true;
-      currentKey = null;
-    }
-  };
-
-  for await (const chunk of stream) {
-    if (callbacks.signal?.aborted) throw new Error("indexing cancelled");
-    bytes += Buffer.byteLength(chunk);
-    for (let index = 0; index < chunk.length; index += 1) {
-      feed(chunk[index]);
-    }
-    callbacks.onProgress?.(bytes, messages);
+  } finally {
+    stream.destroy();
   }
   if (!rootStarted) {
     throw new Error("the file is not a JSON object");
@@ -155,7 +176,7 @@ export async function scanExportFile(
   if (depth !== 0) {
     throw new Error("the export file is not complete JSON");
   }
-  if (capture !== null || inString) {
+  if (captureParts !== null || inString) {
     throw new Error("the export file ends inside a JSON value");
   }
 }

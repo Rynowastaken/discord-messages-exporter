@@ -78,15 +78,16 @@ export function splitRanges(
   if (count < 1) throw new Error("count must be >= 1");
   if (hiId <= loId) return [];
   const span = hiId - loId;
-  const width = BigInt(count);
+  const effectiveCount = span < BigInt(count) ? Number(span) : count;
+  const width = BigInt(effectiveCount);
   const edges: bigint[] = [];
-  for (let index = 0; index <= count; index += 1) {
+  for (let index = 0; index <= effectiveCount; index += 1) {
     edges.push(loId + (span * BigInt(index)) / width);
   }
   edges[0] = loId;
-  edges[count] = hiId;
+  edges[effectiveCount] = hiId;
   const ranges: Array<[bigint, bigint]> = [];
-  for (let index = 0; index < count; index += 1) {
+  for (let index = 0; index < effectiveCount; index += 1) {
     ranges.push([edges[index], edges[index + 1]]);
   }
   return ranges;
@@ -96,8 +97,26 @@ export function clamp(value: number, low: number, high: number): number {
   return Math.max(low, Math.min(high, value));
 }
 
-export function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+export function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+  if (ms <= 0) return Promise.resolve();
+  if (signal?.aborted) {
+    return Promise.reject(
+      signal.reason instanceof Error ? signal.reason : new Error("aborted")
+    );
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(
+        signal?.reason instanceof Error ? signal.reason : new Error("aborted")
+      );
+    };
+    const timer = setTimeout(() => {
+      signal?.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener("abort", onAbort, { once: true });
+  });
 }
 
 export function formatInteger(value: number): string {
@@ -106,11 +125,17 @@ export function formatInteger(value: number): string {
 
 export class StopSignal {
   private stopped = false;
+  private readonly controller = new AbortController();
   private readonly waiters: Array<() => void> = [];
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
 
   set(): void {
     if (this.stopped) return;
     this.stopped = true;
+    this.controller.abort(new Error("stopped"));
     for (const waiter of this.waiters.splice(0)) waiter();
   }
 

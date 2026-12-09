@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { ReactNode } from "react";
 
 interface MessageMarkdownProps {
@@ -35,10 +35,16 @@ function Spoiler({ children }: { children: ReactNode }) {
     <button
       type="button"
       className={`md-spoiler${shown ? " md-spoiler--shown" : ""}`}
+      aria-expanded={shown}
       aria-label={shown ? "Hide spoiler" : "Show spoiler"}
       onClick={(event) => {
         event.stopPropagation();
         setShown((value) => !value);
+      }}
+      onKeyDown={(event) => {
+        if (event.key === "Enter" || event.key === " ") {
+          event.stopPropagation();
+        }
       }}
     >
       {children}
@@ -81,16 +87,18 @@ function CustomEmoji({
   );
 }
 
+const INLINE_TIMESTAMP_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  dateStyle: "medium",
+  timeStyle: "short",
+});
+
 function timestampLabel(raw: string): string {
   const match = raw.match(/^t:(-?\d+)/);
   const seconds = match ? Number(match[1]) : Number.NaN;
   if (!Number.isFinite(seconds)) return raw;
   const date = new Date(seconds * 1000);
   if (Number.isNaN(date.getTime())) return raw;
-  return new Intl.DateTimeFormat("en-GB", {
-    dateStyle: "medium",
-    timeStyle: "short",
-  }).format(date);
+  return INLINE_TIMESTAMP_FORMATTER.format(date);
 }
 
 function renderInline(
@@ -513,18 +521,25 @@ function renderBlocks(
  * Discord-flavoured markdown rendered as React nodes. It never injects HTML,
  * so exported message text cannot act as markup on the console.
  */
-export default function MessageMarkdown({
+function MessageMarkdown({
   content,
   className = "",
   mentions = [],
 }: MessageMarkdownProps) {
-  if (!content.trim()) return null;
-  const mentionMap = new Map(
-    mentions.map((mention) => [mention.id, mention])
-  );
+  const blocks = useMemo(() => {
+    if (!content.trim()) return null;
+    const mentionMap = new Map(
+      mentions.map((mention) => [mention.id, mention])
+    );
+    return renderBlocks(content, mentionMap);
+  }, [content, mentions]);
+
+  if (!blocks) return null;
   return (
     <div className={`message-markdown${className ? ` ${className}` : ""}`}>
-      {renderBlocks(content, mentionMap)}
+      {blocks}
     </div>
   );
 }
+
+export default memo(MessageMarkdown);

@@ -1,0 +1,802 @@
+import { compact, dateSpan, fmt, shortDate } from "./format";
+import type {
+  CheckpointArchetype,
+  CheckpointData,
+  ExportSummary,
+} from "../types";
+
+export interface SparklinePoint {
+  key: string;
+  label: string;
+  count: number;
+}
+
+export interface CheckpointCardInput {
+  item: ExportSummary;
+  checkpoint: CheckpointData;
+  yearLabel: string;
+  scopeLabel: string;
+  archetype: CheckpointArchetype;
+}
+
+const CARD_WIDTH = 1080;
+const CARD_HEIGHT = 1350;
+const IMAGE_TIMEOUT_MS = 1500;
+const FONT_STACK =
+  '"Albert Sans", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei", "Noto Sans CJK TC", system-ui, sans-serif';
+const MONO_STACK =
+  'ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono", monospace';
+
+const COLORS = {
+  base: "#191919",
+  panel: "rgba(36, 36, 36, 0.87)",
+  tile: "rgba(255, 255, 255, 0.035)",
+  edge: "#3c3c3c",
+  hairline: "rgba(255, 255, 255, 0.09)",
+  foreground: "#f2f2f2",
+  muted: "#b7b7b7",
+  faint: "rgba(242, 242, 242, 0.62)",
+  pink: "#8ba89c",
+  pinkSoft: "rgba(139, 168, 156, 0.14)",
+  pinkRing: "rgba(139, 168, 156, 0.42)",
+  sky: "#a4bfb3",
+  skySoft: "rgba(96, 125, 113, 0.22)",
+  skyRing: "rgba(139, 168, 156, 0.38)",
+} as const;
+
+const MONTH_NAMES = [
+  "Jan",
+  "Feb",
+  "Mar",
+  "Apr",
+  "May",
+  "Jun",
+  "Jul",
+  "Aug",
+  "Sep",
+  "Oct",
+  "Nov",
+  "Dec",
+] as const;
+
+function pct(ratio: number): string {
+  return `${Math.round(Math.max(0, ratio) * 100)}%`;
+}
+
+/**
+ * Fallback deterministic archetype evaluator if backend archetype is absent.
+ */
+export function evaluateArchetype(
+  checkpoint: CheckpointData
+): CheckpointArchetype {
+  if (checkpoint.archetype) return checkpoint.archetype;
+  const { stats, code_rate, top_authors_rich } = checkpoint;
+  const topShare = top_authors_rich[0]?.share ?? 0;
+
+  if (stats.night_share >= 0.25) {
+    return {
+      id: "night-owl",
+      title: "Night Owl",
+      icon: "Moon",
+      evidence: `${pct(stats.night_share)} posted between 00:00–06:00 UTC`,
+      metric_key: "night_share",
+      metric_value: stats.night_share,
+    };
+  }
+  if (code_rate >= 0.08) {
+    return {
+      id: "code-crafter",
+      title: "Code Crafter",
+      icon: "Code2",
+      evidence: `${pct(code_rate)} of messages include code blocks`,
+      metric_key: "code_rate",
+      metric_value: code_rate,
+    };
+  }
+  if (stats.link_rate >= 0.2) {
+    return {
+      id: "link-curator",
+      title: "Link Curator",
+      icon: "Link2",
+      evidence: `${pct(stats.link_rate)} of messages share links`,
+      metric_key: "link_rate",
+      metric_value: stats.link_rate,
+    };
+  }
+  if (stats.attachment_rate >= 0.25) {
+    return {
+      id: "media-vault",
+      title: "Media Vault",
+      icon: "Image",
+      evidence: `${pct(stats.attachment_rate)} of messages include attachments`,
+      metric_key: "attachment_rate",
+      metric_value: stats.attachment_rate,
+    };
+  }
+  if (stats.reply_rate >= 0.3) {
+    return {
+      id: "thread-starter",
+      title: "Thread Starter",
+      icon: "Reply",
+      evidence: `${pct(stats.reply_rate)} of messages are direct replies`,
+      metric_key: "reply_rate",
+      metric_value: stats.reply_rate,
+    };
+  }
+  if (stats.average_length >= 160) {
+    return {
+      id: "essayist",
+      title: "Essayist",
+      icon: "FileText",
+      evidence: `Average message runs ${fmt(Math.round(stats.average_length))} characters`,
+      metric_key: "average_length",
+      metric_value: stats.average_length,
+    };
+  }
+  if (stats.authors >= 5 && topShare <= 0.5) {
+    return {
+      id: "town-square",
+      title: "Town Square",
+      icon: "MessagesSquare",
+      evidence: `${fmt(stats.authors)} voices sharing the floor`,
+      metric_key: "authors",
+      metric_value: stats.authors,
+    };
+  }
+  return {
+    id: "steady-signal",
+    title: "Steady Signal",
+    icon: "Activity",
+    evidence: `${stats.messages_per_active_day.toFixed(1)} messages per active day across ${fmt(
+      stats.active_days
+    )} ${stats.active_days === 1 ? "day" : "days"}`,
+    metric_key: "messages_per_active_day",
+    metric_value: stats.messages_per_active_day,
+  };
+}
+
+/**
+ * Aggregates daily activity into monthly buckets, or preserves daily points
+ * when the span is 45 days or shorter.
+ */
+export function aggregateSparkline(
+  activity: Array<{ day: string; count: number }>
+): SparklinePoint[] {
+  if (!activity.length) return [];
+  const sorted = [...activity].sort((a, b) => a.day.localeCompare(b.day));
+  const firstMs = Date.parse(`${sorted[0].day}T00:00:00Z`);
+  const lastMs = Date.parse(`${sorted[sorted.length - 1].day}T00:00:00Z`);
+  const spanDays =
+    Number.isFinite(firstMs) && Number.isFinite(lastMs)
+      ? Math.max(1, Math.round((lastMs - firstMs) / 86_400_000) + 1)
+      : sorted.length;
+
+  if (spanDays <= 45) {
+    return sorted.map((entry) => ({
+      key: entry.day,
+      label: entry.day.slice(5),
+      count: entry.count,
+    }));
+  }
+
+  const byMonth = new Map<string, number>();
+  for (const entry of sorted) {
+    const monthKey = entry.day.slice(0, 7);
+    byMonth.set(monthKey, (byMonth.get(monthKey) ?? 0) + entry.count);
+  }
+  return Array.from(byMonth.entries())
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, count]) => {
+      const monthIdx = Number(key.slice(5, 7)) - 1;
+      const monthName = MONTH_NAMES[monthIdx] ?? key.slice(5, 7);
+      return {
+        key,
+        label: `${monthName} ${key.slice(0, 4)}`,
+        count,
+      };
+    });
+}
+
+function drawRoundedRect(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  width: number,
+  height: number,
+  radius: number
+): void {
+  const r = Math.min(radius, width / 2, height / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + width, y, x + width, y + height, r);
+  ctx.arcTo(x + width, y + height, x, y + height, r);
+  ctx.arcTo(x, y + height, x, y, r);
+  ctx.arcTo(x, y, x + width, y, r);
+  ctx.closePath();
+}
+
+function truncateText(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number
+): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let out = text;
+  while (out.length > 1 && ctx.measureText(`${out}…`).width > maxWidth) {
+    out = out.slice(0, -1);
+  }
+  return `${out}…`;
+}
+
+async function loadSafeImage(
+  url: string | null | undefined
+): Promise<HTMLImageElement | null> {
+  if (!url) return null;
+  const img = await new Promise<HTMLImageElement | null>((resolve) => {
+    const el = new Image();
+    let settled = false;
+    const done = (result: HTMLImageElement | null) => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(timer);
+      resolve(result);
+    };
+    const timer = window.setTimeout(() => done(null), IMAGE_TIMEOUT_MS);
+    el.crossOrigin = "anonymous";
+    el.referrerPolicy = "no-referrer";
+    el.onload = () => done(el.naturalWidth > 0 ? el : null);
+    el.onerror = () => done(null);
+    el.src = url;
+  });
+
+  if (!img) return null;
+
+  try {
+    const scratch = document.createElement("canvas");
+    scratch.width = 2;
+    scratch.height = 2;
+    const sctx = scratch.getContext("2d");
+    if (!sctx) return null;
+    sctx.drawImage(img, 0, 0, 2, 2);
+    scratch.toDataURL("image/png");
+    return img;
+  } catch {
+    return null;
+  }
+}
+
+function drawAvatar(
+  ctx: CanvasRenderingContext2D,
+  img: HTMLImageElement | null,
+  name: string,
+  x: number,
+  y: number,
+  size: number
+): void {
+  const cx = x + size / 2;
+  const cy = y + size / 2;
+  const r = size / 2;
+
+  ctx.save();
+  ctx.beginPath();
+  ctx.arc(cx, cy, r, 0, Math.PI * 2);
+  ctx.closePath();
+  ctx.clip();
+
+  if (img) {
+    ctx.drawImage(img, x, y, size, size);
+  } else {
+    ctx.fillStyle = COLORS.pinkSoft;
+    ctx.fillRect(x, y, size, size);
+    const initial = (name.trim().charAt(0) || "?").toUpperCase();
+    ctx.fillStyle = COLORS.pink;
+    ctx.font = `600 ${Math.round(size * 0.46)}px ${FONT_STACK}`;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(initial, cx, cy + 1);
+  }
+  ctx.restore();
+
+  ctx.strokeStyle = COLORS.pinkRing;
+  ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  ctx.arc(cx, cy, r - 0.75, 0, Math.PI * 2);
+  ctx.stroke();
+}
+
+async function waitForFonts(): Promise<void> {
+  if (!("fonts" in document) || !document.fonts?.ready) return;
+  await Promise.race([
+    document.fonts.ready.catch(() => undefined),
+    new Promise<void>((resolve) => window.setTimeout(resolve, 1200)),
+  ]);
+}
+
+export async function renderCheckpointCardPng(
+  input: CheckpointCardInput
+): Promise<Blob> {
+  await waitForFonts();
+
+  const { item, checkpoint, yearLabel, scopeLabel, archetype } = input;
+  const { stats, focus_author, top_authors_rich, top_sidekick } = checkpoint;
+
+  const primaryVoice = focus_author ?? top_authors_rich[0] ?? null;
+
+  const sidekickAvatarUrl = top_sidekick
+    ? top_sidekick.mode === "sidekick"
+      ? top_sidekick.partner.avatar_url
+      : top_sidekick.primary.avatar_url
+    : primaryVoice?.avatar_url ?? null;
+
+  const topEmojis = stats.top_reactions.slice(0, 3);
+
+  const [voiceImg, ...emojiImgs] = await Promise.all([
+    loadSafeImage(sidekickAvatarUrl),
+    ...topEmojis.map((reaction) =>
+      reaction.emoji_id
+        ? loadSafeImage(
+            `https://cdn.discordapp.com/emojis/${reaction.emoji_id}.png?size=64`
+          )
+        : Promise.resolve(null)
+    ),
+  ]);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = CARD_WIDTH;
+  canvas.height = CARD_HEIGHT;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Could not initialize Canvas 2D context.");
+  }
+
+  // 1. Dark slate-ink ground + pink & sky radial accents
+  ctx.fillStyle = COLORS.base;
+  ctx.fillRect(0, 0, CARD_WIDTH, CARD_HEIGHT);
+
+  const roseGlow = ctx.createRadialGradient(140, 120, 20, 140, 120, 680);
+  roseGlow.addColorStop(0, "rgba(139, 168, 156, 0.18)");
+  roseGlow.addColorStop(1, "rgba(139, 168, 156, 0)");
+  ctx.fillStyle = roseGlow;
+  ctx.fillRect(0, 0, CARD_WIDTH, CARD_HEIGHT);
+
+  const skyGlow = ctx.createRadialGradient(940, 210, 20, 940, 210, 620);
+  skyGlow.addColorStop(0, "rgba(96, 125, 113, 0.16)");
+  skyGlow.addColorStop(1, "rgba(96, 125, 113, 0)");
+  ctx.fillStyle = skyGlow;
+  ctx.fillRect(0, 0, CARD_WIDTH, CARD_HEIGHT);
+
+  const bottomPlum = ctx.createRadialGradient(540, 1280, 40, 540, 1280, 760);
+  bottomPlum.addColorStop(0, "rgba(45, 45, 45, 0.45)");
+  bottomPlum.addColorStop(1, "rgba(25, 25, 25, 0)");
+  ctx.fillStyle = bottomPlum;
+  ctx.fillRect(0, 0, CARD_WIDTH, CARD_HEIGHT);
+
+  // 2. Outer flat glass frame (Wenku8 4px sharp radius, 1px hairline border)
+  const pad = 48;
+  const frameX = pad;
+  const frameY = pad;
+  const frameW = CARD_WIDTH - pad * 2;
+  const frameH = CARD_HEIGHT - pad * 2;
+
+  drawRoundedRect(ctx, frameX, frameY, frameW, frameH, 8);
+  ctx.fillStyle = COLORS.panel;
+  ctx.fill();
+  ctx.strokeStyle = COLORS.edge;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  const innerX = frameX + 48;
+  const innerW = frameW - 96;
+  let y = frameY + 54;
+
+  // 3. Top header: kicker + scope pill
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "left";
+  ctx.font = `600 20px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.pink;
+  ctx.fillText(`CHECKPOINT · ${yearLabel.toUpperCase()}`, innerX, y + 18);
+
+  // Scope pill on top-right (sky accent)
+  ctx.font = `500 19px ${FONT_STACK}`;
+  const pillText = truncateText(ctx, scopeLabel, 360);
+  const pillTextW = ctx.measureText(pillText).width;
+  const pillW = pillTextW + 32;
+  const pillH = 38;
+  const pillX = innerX + innerW - pillW;
+  const pillY = y - 10;
+  drawRoundedRect(ctx, pillX, pillY, pillW, pillH, 999);
+  ctx.fillStyle = COLORS.skySoft;
+  ctx.fill();
+  ctx.strokeStyle = COLORS.skyRing;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+  ctx.fillStyle = COLORS.sky;
+  ctx.textAlign = "center";
+  ctx.textBaseline = "middle";
+  ctx.fillText(pillText, pillX + pillW / 2, pillY + pillH / 2 + 1);
+
+  y += 66;
+
+  // Server / DM / Author title
+  ctx.textAlign = "left";
+  ctx.textBaseline = "alphabetic";
+  const displayTitle = focus_author ? focus_author.display_name : item.name;
+  ctx.font = `300 54px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.foreground;
+  ctx.fillText(truncateText(ctx, displayTitle, innerW), innerX, y);
+
+  y += 36;
+  const spanLine =
+    stats.first_timestamp && stats.last_timestamp
+      ? dateSpan(stats.first_timestamp, stats.last_timestamp)
+      : yearLabel;
+  const subLine = focus_author ? `${item.name} · ${spanLine}` : spanLine;
+  ctx.font = `400 22px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.faint;
+  ctx.fillText(truncateText(ctx, subLine, innerW), innerX, y);
+
+  y += 42;
+  ctx.strokeStyle = COLORS.hairline;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(innerX, y);
+  ctx.lineTo(innerX + innerW, y);
+  ctx.stroke();
+
+  // 4. Hero block: total messages + archetype badge
+  y += 36;
+  ctx.font = `300 112px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.pink;
+  ctx.fillText(fmt(stats.total), innerX, y + 88);
+
+  ctx.font = `400 24px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.muted;
+  ctx.fillText(
+    stats.total === 1 ? "message archived" : "messages archived",
+    innerX,
+    y + 126
+  );
+
+  // Archetype badge block
+  y += 154;
+  const badgeH = 92;
+  drawRoundedRect(ctx, innerX, y, innerW, badgeH, 10);
+  ctx.fillStyle = COLORS.pinkSoft;
+  ctx.fill();
+  ctx.strokeStyle = COLORS.pinkRing;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  ctx.font = `600 16px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.pink;
+  ctx.fillText("ARCHETYPE", innerX + 24, y + 32);
+
+  ctx.font = `400 30px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.foreground;
+  ctx.fillText(archetype.title, innerX + 24, y + 70);
+
+  ctx.font = `400 20px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.muted;
+  ctx.textAlign = "right";
+  ctx.fillText(
+    truncateText(ctx, archetype.evidence, innerW - 310),
+    innerX + innerW - 24,
+    y + 66
+  );
+  ctx.textAlign = "left";
+
+  // 5. 2x2 Key stats grid
+  y += badgeH + 28;
+  const gap = 18;
+  const tileW = (innerW - gap) / 2;
+  const tileH = 122;
+
+  const kpis: Array<{ label: string; value: string; sub: string }> = [
+    {
+      label: "ACTIVE DAYS",
+      value: fmt(stats.active_days),
+      sub: `${stats.messages_per_active_day.toFixed(1)} msg / active day`,
+    },
+    {
+      label: "LONGEST STREAK",
+      value: `${fmt(stats.longest_streak_days)} ${
+        stats.longest_streak_days === 1 ? "day" : "days"
+      }`,
+      sub: "consecutive active days",
+    },
+    {
+      label: "BUSIEST DAY",
+      value: stats.busiest_day ? shortDate(stats.busiest_day.day) : "—",
+      sub: stats.busiest_day
+        ? `${fmt(stats.busiest_day.count)} ${
+            stats.busiest_day.count === 1 ? "message" : "messages"
+          }`
+        : "no dated messages",
+    },
+    {
+      label: "NIGHT OWL SHARE",
+      value: pct(stats.night_share),
+      sub: "posted 00:00–06:00 UTC",
+    },
+  ];
+
+  kpis.forEach((kpi, index) => {
+    const col = index % 2;
+    const row = Math.floor(index / 2);
+    const tx = innerX + col * (tileW + gap);
+    const ty = y + row * (tileH + gap);
+
+    drawRoundedRect(ctx, tx, ty, tileW, tileH, 8);
+    ctx.fillStyle = COLORS.tile;
+    ctx.fill();
+    ctx.strokeStyle = COLORS.hairline;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.font = `600 15px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.faint;
+    ctx.fillText(kpi.label, tx + 22, ty + 32);
+
+    ctx.font = `300 38px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.foreground;
+    ctx.fillText(truncateText(ctx, kpi.value, tileW - 44), tx + 22, ty + 76);
+
+    ctx.font = `400 17px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.muted;
+    ctx.fillText(truncateText(ctx, kpi.sub, tileW - 44), tx + 22, ty + 104);
+  });
+
+  // 6. Highlights strip: Top channel + Top voice/sidekick + Top emojis
+  y += tileH * 2 + gap + 24;
+  const highlightH = 128;
+  const topChannel = stats.top_channels[0];
+
+  drawRoundedRect(ctx, innerX, y, tileW, highlightH, 8);
+  ctx.fillStyle = COLORS.tile;
+  ctx.fill();
+  ctx.strokeStyle = COLORS.hairline;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  if (stats.channels > 1 && topChannel) {
+    ctx.font = `600 15px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.sky;
+    ctx.fillText("TOP CHANNEL", innerX + 22, y + 32);
+
+    ctx.font = `400 30px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.foreground;
+    ctx.fillText(
+      truncateText(ctx, `#${topChannel.name}`, tileW - 44),
+      innerX + 22,
+      y + 74
+    );
+
+    ctx.font = `400 18px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.muted;
+    ctx.fillText(
+      `${fmt(topChannel.count)} messages · ${pct(
+        topChannel.count / Math.max(1, stats.total)
+      )}`,
+      innerX + 22,
+      y + 104
+    );
+  } else {
+    ctx.font = `600 15px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.sky;
+    ctx.fillText("MEDIAN MESSAGE", innerX + 22, y + 32);
+
+    ctx.font = `300 34px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.foreground;
+    ctx.fillText(`${fmt(stats.median_length)} chars`, innerX + 22, y + 76);
+
+    ctx.font = `400 18px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.muted;
+    ctx.fillText(
+      `${pct(stats.reply_rate)} replies · ${pct(stats.attachment_rate)} media`,
+      innerX + 22,
+      y + 104
+    );
+  }
+
+  const rightTileX = innerX + tileW + gap;
+  drawRoundedRect(ctx, rightTileX, y, tileW, highlightH, 8);
+  ctx.fillStyle = COLORS.tile;
+  ctx.fill();
+  ctx.strokeStyle = COLORS.hairline;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  const voiceKicker = top_sidekick
+    ? top_sidekick.mode === "sidekick"
+      ? "TOP SIDEKICK"
+      : "DYNAMIC DUO"
+    : "TOP VOICE";
+  const voiceHeadline = top_sidekick
+    ? top_sidekick.mode === "sidekick"
+      ? top_sidekick.partner.display_name
+      : `${top_sidekick.primary.display_name} ⇄ ${top_sidekick.partner.display_name}`
+    : primaryVoice?.display_name ?? "—";
+  const voiceSub = top_sidekick
+    ? `${fmt(top_sidekick.total)} replies exchanged`
+    : primaryVoice
+      ? `${fmt(primaryVoice.count)} messages · ${pct(primaryVoice.share)}`
+      : "no authors recorded";
+  const voiceAvatarName = top_sidekick
+    ? top_sidekick.mode === "sidekick"
+      ? top_sidekick.partner.display_name
+      : top_sidekick.primary.display_name
+    : primaryVoice?.display_name ?? "?";
+
+  ctx.font = `600 15px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.pink;
+  ctx.fillText(voiceKicker, rightTileX + 22, y + 32);
+
+  drawAvatar(ctx, voiceImg, voiceAvatarName, rightTileX + 22, y + 48, 56);
+
+  ctx.font = `400 26px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.foreground;
+  ctx.fillText(
+    truncateText(ctx, voiceHeadline, tileW - 112),
+    rightTileX + 92,
+    y + 74
+  );
+
+  ctx.font = `400 17px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.muted;
+  ctx.fillText(
+    truncateText(ctx, voiceSub, tileW - 112),
+    rightTileX + 92,
+    y + 102
+  );
+
+  // Top emojis strip
+  y += highlightH + 18;
+  const emojiStripH = 74;
+  drawRoundedRect(ctx, innerX, y, innerW, emojiStripH, 8);
+  ctx.fillStyle = COLORS.tile;
+  ctx.fill();
+  ctx.strokeStyle = COLORS.hairline;
+  ctx.lineWidth = 1;
+  ctx.stroke();
+
+  ctx.font = `600 15px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.faint;
+  ctx.fillText("TOP REACTIONS", innerX + 22, y + 42);
+
+  if (topEmojis.length > 0) {
+    let ex = innerX + 188;
+    topEmojis.forEach((reaction, idx) => {
+      const img = emojiImgs[idx] ?? null;
+      if (img) {
+        ctx.drawImage(img, ex, y + 19, 34, 34);
+        ex += 44;
+      } else {
+        ctx.font = `400 26px ${FONT_STACK}`;
+        ctx.fillStyle = COLORS.foreground;
+        const label = reaction.emoji_id ? `:${reaction.emoji}:` : reaction.emoji;
+        const clipped = truncateText(ctx, label, 120);
+        ctx.fillText(clipped, ex, y + 46);
+        ex += ctx.measureText(clipped).width + 10;
+      }
+      ctx.font = `500 20px ${FONT_STACK}`;
+      ctx.fillStyle = COLORS.muted;
+      const countText = compact(reaction.count);
+      ctx.fillText(countText, ex, y + 44);
+      ex += ctx.measureText(countText).width + 38;
+    });
+  } else {
+    ctx.font = `400 19px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.faint;
+    ctx.fillText("No reactions recorded in this range", innerX + 188, y + 43);
+  }
+
+  // 7. Mini sparkline bar strip
+  y += emojiStripH + 26;
+  const sparkPoints = aggregateSparkline(stats.activity);
+  const sparkH = 76;
+  if (sparkPoints.length > 0) {
+    const maxVal = Math.max(1, ...sparkPoints.map((p) => p.count));
+    const barGap = sparkPoints.length > 24 ? 3 : 6;
+    const barW = Math.max(
+      4,
+      (innerW - barGap * (sparkPoints.length - 1)) / sparkPoints.length
+    );
+
+    sparkPoints.forEach((point, idx) => {
+      const ratio = point.count / maxVal;
+      const bh = Math.max(4, Math.round(ratio * (sparkH - 12)));
+      const bx = innerX + idx * (barW + barGap);
+      const by = y + sparkH - bh;
+      const isPeak = point.count === maxVal && maxVal > 0;
+      drawRoundedRect(ctx, bx, by, barW, bh, 3);
+      ctx.fillStyle = isPeak
+        ? COLORS.pink
+        : "rgba(139, 168, 156, 0.34)";
+      ctx.fill();
+    });
+  }
+
+  // 8. Footer watermark above hairline
+  const footerY = frameY + frameH - 46;
+  ctx.strokeStyle = COLORS.hairline;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(innerX, footerY - 26);
+  ctx.lineTo(innerX + innerW, footerY - 26);
+  ctx.stroke();
+
+  ctx.font = `400 18px ${MONO_STACK}`;
+  ctx.fillStyle = COLORS.faint;
+  ctx.textAlign = "left";
+  ctx.fillText("discord-messages-exporter · local archive", innerX, footerY);
+
+  ctx.textAlign = "right";
+  ctx.fillText(`checkpoint ${yearLabel}`, innerX + innerW, footerY);
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        resolve(blob);
+      } else {
+        reject(new Error("Canvas failed to encode PNG."));
+      }
+    }, "image/png");
+  });
+}
+
+export function formatCheckpointSummaryText(
+  input: CheckpointCardInput
+): string {
+  const { item, checkpoint, yearLabel, archetype } = input;
+  const { stats, focus_author, top_authors_rich, top_sidekick } = checkpoint;
+  const title = focus_author
+    ? `${focus_author.display_name} in ${item.name}`
+    : item.name;
+  const lines: string[] = [
+    `**Discord Checkpoint · ${yearLabel}** — ${title}`,
+    `• **Messages:** ${fmt(stats.total)} across ${fmt(stats.active_days)} active ${
+      stats.active_days === 1 ? "day" : "days"
+    } (${stats.messages_per_active_day.toFixed(1)}/day)`,
+    `• **Longest streak:** ${fmt(stats.longest_streak_days)} ${
+      stats.longest_streak_days === 1 ? "day" : "days"
+    }`,
+  ];
+
+  if (stats.busiest_day) {
+    lines.push(
+      `• **Busiest day:** ${shortDate(stats.busiest_day.day)} (${fmt(
+        stats.busiest_day.count
+      )} messages)`
+    );
+  }
+  if (stats.channels > 1 && stats.top_channels[0]) {
+    lines.push(
+      `• **Top channel:** #${stats.top_channels[0].name} (${fmt(
+        stats.top_channels[0].count
+      )})`
+    );
+  }
+  if (top_sidekick) {
+    const label =
+      top_sidekick.mode === "sidekick"
+        ? `Sidekick: ${top_sidekick.partner.display_name}`
+        : `Dynamic duo: ${top_sidekick.primary.display_name} ⇄ ${top_sidekick.partner.display_name}`;
+    lines.push(`• **${label}** (${fmt(top_sidekick.total)} replies)`);
+  } else if (top_authors_rich[0]) {
+    lines.push(
+      `• **Top voice:** ${top_authors_rich[0].display_name} (${fmt(
+        top_authors_rich[0].count
+      )})`
+    );
+  }
+  if (stats.top_reactions.length > 0) {
+    const emojis = stats.top_reactions
+      .slice(0, 3)
+      .map((r) => `${r.emoji_id ? `:${r.emoji}:` : r.emoji} ${compact(r.count)}`)
+      .join(" · ");
+    lines.push(`• **Top reactions:** ${emojis}`);
+  }
+  lines.push(`• **Archetype:** ${archetype.title} — ${archetype.evidence}`);
+
+  return lines.join("\n");
+}

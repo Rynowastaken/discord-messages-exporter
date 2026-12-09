@@ -1,18 +1,22 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useRef, useState } from "react";
 import useJobs from "./hooks/useJobs";
 import { useHashRoute } from "./hooks/useHashRoute";
-import { api } from "./api";
+import { api, isActive } from "./api";
 import TopBar from "./components/TopBar";
 import TokenPrompt from "./components/TokenPrompt";
+import TitleBar from "./components/TitleBar";
+import ArchiveBackdrop from "./components/ArchiveBackdrop";
+import ScrollEdgeBlur from "./components/ScrollEdgeBlur";
 import { applyAppearance } from "./lib/appearance";
-import ConsolePage from "./pages/ConsolePage";
-import DashboardPage from "./pages/DashboardPage";
-import ExplorerPage from "./pages/ExplorerPage";
-import InsightsPage from "./pages/InsightsPage";
-import MessagesPage from "./pages/MessagesPage";
+import { usesCustomTitleBar } from "./lib/desktop";
 import type { Identity, StartPayload, TokenStatus } from "./types";
 
-const ACTIVE = new Set(["queued", "resolving", "running", "stopping"]);
+const ConsolePage = lazy(() => import("./pages/ConsolePage"));
+const DashboardPage = lazy(() => import("./pages/DashboardPage"));
+const ExplorerPage = lazy(() => import("./pages/ExplorerPage"));
+const InsightsPage = lazy(() => import("./pages/InsightsPage"));
+const MessagesPage = lazy(() => import("./pages/MessagesPage"));
+const CheckpointPage = lazy(() => import("./pages/CheckpointPage"));
 
 export default function App() {
   const jobsState = useJobs();
@@ -25,13 +29,14 @@ export default function App() {
   const [tokenPromptOpen, setTokenPromptOpen] = useState(false);
   const [tokenPromptShown, setTokenPromptShown] = useState(false);
   const identityRequest = useRef(0);
-  const activeJob = jobsState.jobs.find((item) => ACTIVE.has(item.status));
+  const activeJob = jobsState.jobs.find((item) => isActive(item.status));
   const section =
     route.name === "dashboard"
       ? "dashboard"
       : route.name === "export"
         ? "export"
         : "explorer";
+  const customTitleBar = usesCustomTitleBar();
 
   useEffect(() => {
     const titles: Record<string, string> = {
@@ -40,6 +45,7 @@ export default function App() {
       explorer: "Explorer",
       messages: "Messages",
       insights: "Insights",
+      checkpoint: "Checkpoint",
     };
     document.title = `${titles[route.name] ?? "Console"} · Discord Messages Exporter`;
   }, [route.name]);
@@ -189,8 +195,13 @@ export default function App() {
   }
 
   return (
-    <div className="app">
+    <div className={`app${customTitleBar ? " app--custom-titlebar" : ""}`}>
+      {customTitleBar ? <TitleBar /> : null}
+      <a className="skip-link" href="#content">
+        Skip to content
+      </a>
       <div className="app-backdrop" aria-hidden="true" />
+      <ArchiveBackdrop />
       <div className="shell">
         <TopBar
           section={section}
@@ -200,44 +211,65 @@ export default function App() {
         />
 
         <div className="page">
-          <main id="content">
-          {route.name === "dashboard" ? (
-            <DashboardPage
-              jobsState={jobsState}
-              identity={identity}
-              identityError={identityError}
-              identityLoading={identityLoading}
-            />
-          ) : null}
+          <main id="content" tabIndex={-1}>
+            <Suspense
+              fallback={
+                <div className="module-empty" role="status">
+                  <p>Loading view…</p>
+                </div>
+              }
+            >
+              {route.name === "dashboard" ? (
+                <DashboardPage
+                  jobsState={jobsState}
+                  identity={identity}
+                  identityError={identityError}
+                  identityLoading={identityLoading}
+                />
+              ) : null}
 
-          {route.name === "export" ? (
-            <ConsolePage
-              jobsState={jobsState}
-              activeJob={activeJob}
-              sessionToken={sessionToken}
-              sessionIsBot={sessionIsBot}
-              identity={identity}
-              identityError={identityError}
-              identityLoading={identityLoading}
-              onStart={handleStart}
-              onToken={handleToken}
-              onRequestToken={() => setTokenPromptOpen(true)}
-            />
-          ) : null}
+              {route.name === "export" ? (
+                <ConsolePage
+                  jobsState={jobsState}
+                  activeJob={activeJob}
+                  sessionToken={sessionToken}
+                  sessionIsBot={sessionIsBot}
+                  identity={identity}
+                  identityError={identityError}
+                  identityLoading={identityLoading}
+                  onStart={handleStart}
+                  onToken={handleToken}
+                  onRequestToken={() => setTokenPromptOpen(true)}
+                />
+              ) : null}
 
-          {route.name === "explorer" ? <ExplorerPage /> : null}
+              {route.name === "explorer" ? <ExplorerPage /> : null}
 
-          {route.name === "messages" ? (
-            <MessagesPage exportId={route.exportId} initialQuery={route.query} />
-          ) : null}
+              {route.name === "messages" ? (
+                <MessagesPage
+                  key={route.exportId}
+                  exportId={route.exportId}
+                  initialQuery={route.query}
+                />
+              ) : null}
 
-          {route.name === "insights" ? (
-            <InsightsPage exportId={route.exportId} />
-          ) : null}
-        </main>
+              {route.name === "insights" ? (
+                <InsightsPage key={route.exportId} exportId={route.exportId} />
+              ) : null}
 
+              {route.name === "checkpoint" ? (
+                <CheckpointPage
+                  key={route.exportId}
+                  exportId={route.exportId}
+                  initialYear={route.year}
+                  initialAuthor={route.author}
+                />
+              ) : null}
+            </Suspense>
+          </main>
         </div>
       </div>
+      <ScrollEdgeBlur />
       <TokenPrompt
         open={tokenPromptOpen}
         onClose={() => setTokenPromptOpen(false)}

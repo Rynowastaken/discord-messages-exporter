@@ -221,6 +221,103 @@ export interface ExportStats {
   length_buckets: Array<{ label: string; count: number }>;
 }
 
+export interface CheckpointAuthor {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  count: number;
+  share: number;
+}
+
+export interface CheckpointFocusAuthor extends CheckpointAuthor {
+  rank: number | null;
+}
+
+export interface CheckpointSidekick {
+  mode: "duo" | "sidekick";
+  primary: CheckpointAuthor;
+  partner: CheckpointAuthor;
+  sent: number;
+  received: number;
+  total: number;
+}
+
+export type CheckpointArchetypeId =
+  | "night-owl"
+  | "code-crafter"
+  | "link-curator"
+  | "media-vault"
+  | "thread-starter"
+  | "essayist"
+  | "town-square"
+  | "steady-signal";
+
+export type CheckpointArchetypeIcon =
+  | "Moon"
+  | "Code2"
+  | "Link2"
+  | "Image"
+  | "Reply"
+  | "FileText"
+  | "MessagesSquare"
+  | "Activity";
+
+export interface CheckpointArchetype {
+  id: CheckpointArchetypeId;
+  title: string;
+  icon: CheckpointArchetypeIcon;
+  evidence: string;
+  metric_key:
+    | "night_share"
+    | "code_rate"
+    | "link_rate"
+    | "attachment_rate"
+    | "reply_rate"
+    | "average_length"
+    | "authors"
+    | "messages_per_active_day";
+  metric_value: number;
+}
+
+export interface CheckpointHighlightMessage {
+  id: string;
+  timestamp: string;
+  author_id: string | null;
+  author_name: string;
+  length: number;
+  content: string;
+}
+
+export interface CheckpointHighlights {
+  longest: CheckpointHighlightMessage | null;
+  first: CheckpointHighlightMessage | null;
+  last: CheckpointHighlightMessage | null;
+}
+
+export interface CheckpointMonthlyPoint {
+  month: string;
+  count: number;
+}
+
+export interface CheckpointData {
+  year: number | null;
+  available_years: number[];
+  scope_total: number;
+  author_share: number | null;
+  focus_author: CheckpointFocusAuthor | null;
+  stats: ExportStats;
+  code_messages: number;
+  code_rate: number;
+  media_messages: number;
+  media_rate: number;
+  top_authors_rich: CheckpointAuthor[];
+  top_sidekick: CheckpointSidekick | null;
+  monthly_series: CheckpointMonthlyPoint[];
+  highlights: CheckpointHighlights;
+  archetype: CheckpointArchetype | null;
+}
+
 const INDEX_SCHEMA = 6;
 
 interface IndexMeta {
@@ -233,12 +330,63 @@ interface IndexMeta {
 
 const records = new Map<string, ExportRecord>();
 const indexing = new Map<string, Promise<void>>();
+const dbPool = new Map<string, DatabaseSync>();
+const facetsCache = new Map<string, ExportFacets>();
+const statsCache = new Map<string, ExportStats>();
+const checkpointCache = new Map<string, CheckpointData>();
+let refreshInFlight: Promise<ExportSummary[]> | null = null;
+
+const MAX_DB_POOL = 8;
+const MAX_QUERY_CACHE = 32;
 const IMPORT_ID = /^import-[a-f0-9]{12}$/;
 const JOB_ID = /^job-[A-Za-z0-9_-]{1,80}$/;
 const MAX_NAME = 160;
 
 let libraryRunsDir = RUNS_DIR;
 let libraryExportsDir = EXPORTS_DIR;
+
+function evictExportCaches(id?: string): void {
+  if (!id) {
+    for (const db of dbPool.values()) {
+      try {
+        db.close();
+      } catch {
+        // Already closed.
+      }
+    }
+    dbPool.clear();
+    facetsCache.clear();
+    statsCache.clear();
+    checkpointCache.clear();
+    return;
+  }
+  const record = records.get(id);
+  if (record) {
+    const db = dbPool.get(record.indexPath);
+    if (db) {
+      try {
+        db.close();
+      } catch {
+        // Already closed.
+      }
+      dbPool.delete(record.indexPath);
+    }
+  }
+  const prefix = `${id}:`;
+  for (const key of facetsCache.keys()) {
+    if (key.startsWith(prefix)) facetsCache.delete(key);
+  }
+  for (const key of statsCache.keys()) {
+    if (key.startsWith(prefix)) statsCache.delete(key);
+  }
+  for (const key of checkpointCache.keys()) {
+    if (key.startsWith(prefix)) checkpointCache.delete(key);
+  }
+}
+
+export function closeExportCaches(): void {
+  evictExportCaches();
+}
 
 /** Point the library at other directories. Used by tests and deployments. */
 export function configureExportLibrary(options: {
@@ -247,6 +395,7 @@ export function configureExportLibrary(options: {
 }): void {
   if (options.runsDir) libraryRunsDir = options.runsDir;
   if (options.exportsDir) libraryExportsDir = options.exportsDir;
+  evictExportCaches();
   records.clear();
 }
 
@@ -390,6 +539,28 @@ function readIndexMeta(indexPath: string): IndexMeta | null {
   }
 }
 
+function readIndexedAuthorFromDb(
+  db: DatabaseSync,
+  authorId: string
+): { name?: string | null; global_name?: string | null } | null {
+  const row = db
+    .prepare(
+      `SELECT author_name, author_global_name FROM messages
+       WHERE author_id = ?
+         AND (COALESCE(author_global_name, '') <> ''
+           OR COALESCE(author_name, '') <> '')
+       ORDER BY id LIMIT 1`
+    )
+    .get(authorId) as
+    | { author_name?: string | null; author_global_name?: string | null }
+    | undefined;
+  if (!row) return null;
+  return {
+    name: row.author_name || null,
+    global_name: row.author_global_name || null,
+  };
+}
+
 function readIndexedAuthor(
   indexPath: string,
   authorId: string
@@ -398,22 +569,7 @@ function readIndexedAuthor(
   let db: DatabaseSync | null = null;
   try {
     db = new DatabaseSync(indexPath, { readOnly: true });
-    const row = db
-      .prepare(
-        `SELECT author_name, author_global_name FROM messages
-         WHERE author_id = ?
-           AND (COALESCE(author_global_name, '') <> ''
-             OR COALESCE(author_name, '') <> '')
-         ORDER BY id LIMIT 1`
-      )
-      .get(authorId) as
-      | { author_name?: string | null; author_global_name?: string | null }
-      | undefined;
-    if (!row) return null;
-    return {
-      name: row.author_name || null,
-      global_name: row.author_global_name || null,
-    };
+    return readIndexedAuthorFromDb(db, authorId);
   } catch {
     return null;
   } finally {
@@ -559,16 +715,25 @@ async function refreshImports(): Promise<Set<string>> {
 }
 
 export async function refreshExports(): Promise<ExportSummary[]> {
-  await mkdir(libraryExportsDir, { recursive: true });
-  const jobs = await refreshJobs();
-  const imports = await refreshImports();
-  const seen = new Set([...jobs, ...imports]);
-  for (const id of [...records.keys()]) {
-    if (!seen.has(id) && records.get(id)?.status !== "indexing") {
-      records.delete(id);
+  if (refreshInFlight) return refreshInFlight;
+  const task = (async () => {
+    await mkdir(libraryExportsDir, { recursive: true });
+    const [jobs, imports] = await Promise.all([refreshJobs(), refreshImports()]);
+    const seen = new Set([...jobs, ...imports]);
+    for (const id of [...records.keys()]) {
+      if (!seen.has(id) && records.get(id)?.status !== "indexing") {
+        evictExportCaches(id);
+        records.delete(id);
+      }
     }
+    return listExports();
+  })();
+  refreshInFlight = task;
+  try {
+    return await task;
+  } finally {
+    if (refreshInFlight === task) refreshInFlight = null;
   }
-  return listExports();
 }
 
 export function listExports(): ExportSummary[] {
@@ -667,6 +832,7 @@ export async function ensureIndexed(
 export async function removeImport(id: string): Promise<boolean> {
   const record = records.get(id);
   if (!record || record.kind !== "import") return false;
+  evictExportCaches(id);
   records.delete(id);
   await rm(record.directory, { recursive: true, force: true });
   return true;
@@ -701,9 +867,15 @@ export async function hideJobExport(id: string): Promise<boolean> {
   hidden.add(id);
   await mkdir(libraryRunsDir, { recursive: true });
   const target = hiddenJobsPath();
-  const tmp = `${target}.tmp`;
-  await writeFile(tmp, JSON.stringify([...hidden].sort(), null, 2), "utf8");
-  await rename(tmp, target);
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, JSON.stringify([...hidden].sort(), null, 2), "utf8");
+    await rename(tmp, target);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
+  evictExportCaches(id);
   records.delete(id);
   return true;
 }
@@ -714,6 +886,7 @@ export async function reindexExport(
   const record = records.get(id);
   if (!record) return null;
   if (record.status === "indexing") return publicRecord(record);
+  evictExportCaches(id);
   record.status = "unindexed";
   record.error = null;
   return ensureIndexed(id);
@@ -994,7 +1167,7 @@ export async function buildIndex(
   onProgress?: (bytes: number, indexed: number) => void
 ): Promise<IndexResult> {
   await mkdir(dirname(indexPath), { recursive: true });
-  const tmpPath = `${indexPath}.tmp`;
+  const tmpPath = `${indexPath}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   await rm(tmpPath, { force: true });
   await rm(`${tmpPath}-wal`, { force: true });
   await rm(`${tmpPath}-shm`, { force: true });
@@ -1009,6 +1182,8 @@ export async function buildIndex(
     db.exec(`
       PRAGMA journal_mode = OFF;
       PRAGMA synchronous = OFF;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -64000;
       CREATE TABLE meta (
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
@@ -1038,9 +1213,6 @@ export async function buildIndex(
         has_sticker INTEGER NOT NULL DEFAULT 0,
         raw TEXT NOT NULL
       );
-      CREATE INDEX messages_time ON messages(timestamp, id);
-      CREATE INDEX messages_author ON messages(author_id);
-      CREATE INDEX messages_channel ON messages(channel_id);
       CREATE TABLE attachments (
         message_id TEXT NOT NULL,
         attachment_id TEXT NOT NULL,
@@ -1069,7 +1241,6 @@ export async function buildIndex(
       );
       CREATE UNIQUE INDEX words_unique
         ON words(message_id, word);
-      CREATE INDEX words_word ON words(word);
       CREATE VIRTUAL TABLE messages_fts USING fts5(
         content,
         content='messages',
@@ -1174,6 +1345,12 @@ export async function buildIndex(
     });
     db.exec("COMMIT");
     committed = true;
+    db.exec(`
+      CREATE INDEX messages_time ON messages(timestamp, id);
+      CREATE INDEX messages_author ON messages(author_id);
+      CREATE INDEX messages_channel ON messages(channel_id);
+      CREATE INDEX words_word ON words(word);
+    `);
     if (channelNames.size) {
       const updateChannel = db.prepare(
         "UPDATE messages SET channel_name = ? WHERE channel_id = ?"
@@ -1188,7 +1365,7 @@ export async function buildIndex(
       indexedMetadata?.target_user_id &&
       (!indexedMetadata.mode || indexedMetadata.mode === "author")
     ) {
-      const author = readIndexedAuthor(tmpPath, indexedMetadata.target_user_id);
+      const author = readIndexedAuthorFromDb(db, indexedMetadata.target_user_id);
       if (author) {
         indexedMetadata.author = {
           id: indexedMetadata.target_user_id,
@@ -1216,9 +1393,22 @@ export async function buildIndex(
     );
     setMeta.run("indexed_at", nowIso());
     db.close();
-    // Windows rename does not reliably replace an existing file.
-    await rm(indexPath, { force: true });
-    await rename(tmpPath, indexPath);
+    const cachedDb = dbPool.get(indexPath);
+    if (cachedDb) {
+      try {
+        cachedDb.close();
+      } catch {
+        // Already closed.
+      }
+      dbPool.delete(indexPath);
+    }
+    try {
+      await rename(tmpPath, indexPath);
+    } catch {
+      // Windows rename may refuse to replace an existing file.
+      await rm(indexPath, { force: true });
+      await rename(tmpPath, indexPath);
+    }
     return { count, metadata };
   } catch (err) {
     if (!committed) {
@@ -1241,7 +1431,37 @@ export async function buildIndex(
 }
 
 function openIndex(indexPath: string): DatabaseSync {
-  return new DatabaseSync(indexPath, { readOnly: true });
+  const existing = dbPool.get(indexPath);
+  if (existing) {
+    dbPool.delete(indexPath);
+    dbPool.set(indexPath, existing);
+    return existing;
+  }
+  const db = new DatabaseSync(indexPath, { readOnly: true });
+  db.exec("PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;");
+  dbPool.set(indexPath, db);
+  if (dbPool.size > MAX_DB_POOL) {
+    const oldestKey = dbPool.keys().next().value;
+    if (oldestKey) {
+      const oldest = dbPool.get(oldestKey);
+      dbPool.delete(oldestKey);
+      try {
+        oldest?.close();
+      } catch {
+        // Already closed.
+      }
+    }
+  }
+  return db;
+}
+
+function lruSet<T>(cache: Map<string, T>, key: string, value: T): void {
+  if (cache.has(key)) cache.delete(key);
+  cache.set(key, value);
+  if (cache.size > MAX_QUERY_CACHE) {
+    const oldest = cache.keys().next().value;
+    if (oldest !== undefined) cache.delete(oldest);
+  }
 }
 
 function likeEscape(value: string): string {
@@ -1284,7 +1504,7 @@ const CONTENT_CLAUSES: Record<MessageContentKind, string> = {
   stickers: "m.has_sticker = 1",
 };
 
-const CONTENT_KINDS = Object.keys(CONTENT_CLAUSES) as MessageContentKind[];
+export const CONTENT_KINDS = Object.keys(CONTENT_CLAUSES) as MessageContentKind[];
 
 function buildFilter(
   filters: ExportFilters,
@@ -1491,8 +1711,7 @@ export function queryMessages(
 ): MessagePage | null {  const record = records.get(id);
   if (!record || record.status !== "ready") return null;
   const db = openIndex(record.indexPath);
-  try {
-    const filter = buildFilter(filters);
+  const filter = buildFilter(filters);
     const totalRow = db
       .prepare(
         `SELECT COUNT(*) AS total FROM ${filter.from}${filter.where}`
@@ -1569,9 +1788,6 @@ export function queryMessages(
       limit,
       has_more: offset + rows.length < total,
     };
-  } finally {
-    db.close();
-  }
 }
 
 export function queryMessage(
@@ -1589,8 +1805,6 @@ export function queryMessage(
     return JSON.parse(row.raw) as Record<string, unknown>;
   } catch {
     return null;
-  } finally {
-    db.close();
   }
 }
 
@@ -1624,50 +1838,48 @@ function facetQuery(
 export function queryFacets(id: string): ExportFacets | null {
   const record = records.get(id);
   if (!record || record.status !== "ready") return null;
-  const db = openIndex(record.indexPath);
-  try {
-    const filter = buildFilter({}, false);
-    const bounds = db
-      .prepare(
-        `SELECT MIN(timestamp) AS first, MAX(timestamp) AS last
-         FROM ${filter.from}${filter.where}`
-      )
-      .get(...filter.params) as
-      | { first?: string; last?: string }
-      | undefined;
-    const contentCounts = db
-      .prepare(
-        `SELECT SUM(m.has_text) AS text,
-                SUM(CASE WHEN m.has_image = 1 OR m.has_video = 1 THEN 1 ELSE 0 END) AS media,
-                SUM(m.has_image) AS images,
-                SUM(m.has_video) AS videos,
-                SUM(m.has_audio) AS audio,
-                SUM(m.has_file) AS files,
-                SUM(m.has_code) AS code,
-                SUM(m.has_link) AS links,
-                SUM(m.has_sticker) AS stickers
-         FROM ${filter.from}${filter.where}`
-      )
-      .get(...filter.params) as Record<string, unknown> | undefined;
-    return {
-      authors: facetQuery(db, "author", filter.from, filter.where, filter.params),
-      channels: facetQuery(
-        db,
-        "channel",
-        filter.from,
-        filter.where,
-        filter.params
-      ),
-      content: CONTENT_KINDS.map((kind) => ({
-        id: kind,
-        count: asNumber(contentCounts?.[kind]),
-      })),
-      first_timestamp: bounds?.first ?? null,
-      last_timestamp: bounds?.last ?? null,
-    };
-  } finally {
-    db.close();
+  const cacheKey = `${id}:${record.modified_at}`;
+  const cached = facetsCache.get(cacheKey);
+  if (cached) {
+    lruSet(facetsCache, cacheKey, cached);
+    return cached;
   }
+  const db = openIndex(record.indexPath);
+  const filter = buildFilter({}, false);
+  const summary = db
+    .prepare(
+      `SELECT MIN(m.timestamp) AS first,
+              MAX(m.timestamp) AS last,
+              SUM(m.has_text) AS text,
+              SUM(CASE WHEN m.has_image = 1 OR m.has_video = 1 THEN 1 ELSE 0 END) AS media,
+              SUM(m.has_image) AS images,
+              SUM(m.has_video) AS videos,
+              SUM(m.has_audio) AS audio,
+              SUM(m.has_file) AS files,
+              SUM(m.has_code) AS code,
+              SUM(m.has_link) AS links,
+              SUM(m.has_sticker) AS stickers
+       FROM ${filter.from}${filter.where}`
+    )
+    .get(...filter.params) as Record<string, unknown> | undefined;
+  const result: ExportFacets = {
+    authors: facetQuery(db, "author", filter.from, filter.where, filter.params),
+    channels: facetQuery(
+      db,
+      "channel",
+      filter.from,
+      filter.where,
+      filter.params
+    ),
+    content: CONTENT_KINDS.map((kind) => ({
+      id: kind,
+      count: asNumber(summary?.[kind]),
+    })),
+    first_timestamp: (summary?.first as string | undefined) ?? null,
+    last_timestamp: (summary?.last as string | undefined) ?? null,
+  };
+  lruSet(facetsCache, cacheKey, result);
+  return result;
 }
 
 export function queryStats(
@@ -1676,27 +1888,38 @@ export function queryStats(
 ): ExportStats | null {
   const record = records.get(id);
   if (!record || record.status !== "ready") return null;
+  const cacheKey = `${id}:${record.modified_at}:${JSON.stringify(filters)}`;
+  const cached = statsCache.get(cacheKey);
+  if (cached) {
+    lruSet(statsCache, cacheKey, cached);
+    return cached;
+  }
   const db = openIndex(record.indexPath);
-  try {
-    const filter = buildFilter(filters);
-    const ftsJoin = filter.from.includes("JOIN")
-      ? " JOIN messages_fts f ON f.rowid = m.rowid"
-      : "";
-    const summary = db
-      .prepare(
-        `SELECT COUNT(*) AS total,
-                COUNT(DISTINCT m.author_id) AS authors,
-                COUNT(DISTINCT m.channel_id) AS channels,
-                MIN(m.timestamp) AS first,
-                MAX(m.timestamp) AS last,
-                SUM(m.attachment_count) AS attachments,
-                SUM(m.reaction_count) AS reactions,
-                SUM(m.edited) AS edited,
-                SUM(CASE WHEN m.reply_to_id <> '' THEN 1 ELSE 0 END) AS replies,
-                AVG(length(m.content)) AS average_length
-         FROM ${filter.from}${filter.where}`
-      )
-      .get(...filter.params) as Record<string, unknown> | undefined;
+  const filter = buildFilter(filters);
+  const ftsJoin = filter.from.includes("JOIN")
+    ? " JOIN messages_fts f ON f.rowid = m.rowid"
+    : "";
+  const summary = db
+    .prepare(
+      `SELECT COUNT(*) AS total,
+              COUNT(DISTINCT m.author_id) AS authors,
+              COUNT(DISTINCT m.channel_id) AS channels,
+              MIN(m.timestamp) AS first,
+              MAX(m.timestamp) AS last,
+              SUM(m.attachment_count) AS attachments,
+              SUM(CASE WHEN m.attachment_count > 0 THEN 1 ELSE 0 END) AS attachment_messages,
+              SUM(m.reaction_count) AS reactions,
+              SUM(m.edited) AS edited,
+              SUM(CASE WHEN m.reply_to_id <> '' THEN 1 ELSE 0 END) AS replies,
+              AVG(length(m.content)) AS average_length,
+              SUM(CASE WHEN length(m.content) <= 50 THEN 1 ELSE 0 END) AS b_1_50,
+              SUM(CASE WHEN length(m.content) > 50 AND length(m.content) <= 140 THEN 1 ELSE 0 END) AS b_51_140,
+              SUM(CASE WHEN length(m.content) > 140 AND length(m.content) <= 280 THEN 1 ELSE 0 END) AS b_141_280,
+              SUM(CASE WHEN length(m.content) > 280 AND length(m.content) <= 1000 THEN 1 ELSE 0 END) AS b_281_1000,
+              SUM(CASE WHEN length(m.content) > 1000 THEN 1 ELSE 0 END) AS b_1001_plus
+       FROM ${filter.from}${filter.where}`
+    )
+    .get(...filter.params) as Record<string, unknown> | undefined;
     const total = asNumber(summary?.total);
     const activity = db
       .prepare(
@@ -1786,12 +2009,6 @@ export function queryStats(
       40
     );
 
-    const attachmentMessages = db
-      .prepare(
-        `SELECT COUNT(DISTINCT a.message_id) AS count
-         FROM attachments a JOIN messages m ON m.id = a.message_id${ftsJoin}${filter.where}`
-      )
-      .get(...filter.params) as { count?: number } | undefined;
     const linkMessages = db
       .prepare(
         `SELECT COUNT(DISTINCT l.message_id) AS count
@@ -1858,26 +2075,13 @@ export function queryStats(
       | { timestamp?: string; previous?: string; seconds?: number }
       | undefined;
 
-    const lengthRows = db
-      .prepare(
-        `SELECT CASE
-                  WHEN length(m.content) <= 50 THEN '1-50'
-                  WHEN length(m.content) <= 140 THEN '51-140'
-                  WHEN length(m.content) <= 280 THEN '141-280'
-                  WHEN length(m.content) <= 1000 THEN '281-1000'
-                  ELSE '1001+'
-                END AS label,
-                COUNT(*) AS count
-         FROM ${filter.from}${filter.where}
-         GROUP BY label`
-      )
-      .all(...filter.params) as Array<Record<string, unknown>>;
-    const lengthMap = new Map(
-      lengthRows.map((row) => [sqlValue(row.label), asNumber(row.count)])
-    );
-    const lengthBuckets = ["1-50", "51-140", "141-280", "281-1000", "1001+"].map(
-      (label) => ({ label, count: lengthMap.get(label) ?? 0 })
-    );
+    const lengthBuckets = [
+      { label: "1-50", count: asNumber(summary?.b_1_50) },
+      { label: "51-140", count: asNumber(summary?.b_51_140) },
+      { label: "141-280", count: asNumber(summary?.b_141_280) },
+      { label: "281-1000", count: asNumber(summary?.b_281_1000) },
+      { label: "1001+", count: asNumber(summary?.b_1001_plus) },
+    ];
 
     const busiestDay = activityRows.reduce<{ day: string; count: number } | null>(
       (best, row) => (!best || row.count > best.count ? row : best),
@@ -1906,109 +2110,614 @@ export function queryStats(
       .filter((row) => row.hour >= 0 && row.hour < 6)
       .reduce((sum, row) => sum + row.count, 0);
 
-    return {
-      scope: hasFilters(filters) ? "filtered" : "all",
-      total,
-      authors: asNumber(summary?.authors),
-      channels: asNumber(summary?.channels),
-      first_timestamp: (summary?.first as string | undefined) ?? null,
-      last_timestamp: (summary?.last as string | undefined) ?? null,
-      active_days: activeDays,
-      attachments: asNumber(summary?.attachments),
-      reactions: asNumber(summary?.reactions),
-      edited: asNumber(summary?.edited),
-      replies: asNumber(summary?.replies),
-      average_length: round1(asNumber(summary?.average_length)),
-      median_length: asNumber(median?.len),
-      messages_per_active_day: activeDays
-        ? round1(total / activeDays)
-        : 0,
-      night_share: total ? nightMessages / total : 0,
-      reply_rate: total ? asNumber(summary?.replies) / total : 0,
-      edit_rate: total ? asNumber(summary?.edited) / total : 0,
-      attachment_rate: total
-        ? asNumber(attachmentMessages?.count) / total
-        : 0,
-      link_rate: total ? asNumber(linkMessages?.count) / total : 0,
-      longest_streak_days: longestStreak,
-      busiest_day: busiestDay,
-      busiest_hour: busiestHour,
-      longest_gap:
-        gap?.timestamp && gap.previous
-          ? {
-              seconds: round1(asNumber(gap.seconds)),
-              from: gap.previous,
-              to: gap.timestamp,
-            }
-          : null,
-      longest_message:
-        longestMessage && sqlValue(longestMessage.id)
-          ? {
-              id: sqlValue(longestMessage.id),
-              author_name:
-                sqlValue(longestMessage.author_name) || "unknown",
-              length: asNumber(longestMessage.length),
-              content: sqlValue(longestMessage.content),
-            }
-          : null,
-      first_message:
-        firstMessage && sqlValue(firstMessage.id)
-          ? {
-              id: sqlValue(firstMessage.id),
-              timestamp: sqlValue(firstMessage.timestamp),
-              author_name: sqlValue(firstMessage.author_name) || "unknown",
-              content: sqlValue(firstMessage.content),
-            }
-          : null,
-      last_message:
-        lastMessage && sqlValue(lastMessage.id)
-          ? {
-              id: sqlValue(lastMessage.id),
-              timestamp: sqlValue(lastMessage.timestamp),
-              author_name: sqlValue(lastMessage.author_name) || "unknown",
-              content: sqlValue(lastMessage.content),
-            }
-          : null,
-      activity: activityRows,
-      clock: clockRows,
-      top_authors: facetQuery(
-        db,
-        "author",
-        filter.from,
-        filter.where,
-        filter.params
-      ).slice(0, 10),
-      top_channels: facetQuery(
-        db,
-        "channel",
-        filter.from,
-        filter.where,
-        filter.params
-      ).slice(0, 10),
-      attachment_types: attachmentTypes.map((row) => ({
-        type: sqlValue(row.type) || "unknown",
-        count: asNumber(row.count),
-      })),
-      top_reactions: topReactions.map((row) => ({
-        emoji: sqlValue(row.emoji) || "unknown",
-        emoji_id: sqlValue(row.emoji_id) || null,
-        count: asNumber(row.count),
-      })),
-      top_domains: topDomains.map((row) => ({
-        domain: sqlValue(row.domain) || "unknown",
-        count: asNumber(row.count),
-      })),
-      top_words: topWords.map((row) => ({
-        word: sqlValue(row.word) || "unknown",
-        count: asNumber(row.count),
-      })),
-      length_buckets: lengthBuckets,
-    };
-  } finally {
-    db.close();
-  }
+  const result: ExportStats = {
+    scope: hasFilters(filters) ? "filtered" : "all",
+    total,
+    authors: asNumber(summary?.authors),
+    channels: asNumber(summary?.channels),
+    first_timestamp: (summary?.first as string | undefined) ?? null,
+    last_timestamp: (summary?.last as string | undefined) ?? null,
+    active_days: activeDays,
+    attachments: asNumber(summary?.attachments),
+    reactions: asNumber(summary?.reactions),
+    edited: asNumber(summary?.edited),
+    replies: asNumber(summary?.replies),
+    average_length: round1(asNumber(summary?.average_length)),
+    median_length: asNumber(median?.len),
+    messages_per_active_day: activeDays
+      ? round1(total / activeDays)
+      : 0,
+    night_share: total ? nightMessages / total : 0,
+    reply_rate: total ? asNumber(summary?.replies) / total : 0,
+    edit_rate: total ? asNumber(summary?.edited) / total : 0,
+    attachment_rate: total
+      ? asNumber(summary?.attachment_messages) / total
+      : 0,
+    link_rate: total ? asNumber(linkMessages?.count) / total : 0,
+    longest_streak_days: longestStreak,
+    busiest_day: busiestDay,
+    busiest_hour: busiestHour,
+    longest_gap:
+      gap?.timestamp && gap.previous
+        ? {
+            seconds: round1(asNumber(gap.seconds)),
+            from: gap.previous,
+            to: gap.timestamp,
+          }
+        : null,
+    longest_message:
+      longestMessage && sqlValue(longestMessage.id)
+        ? {
+            id: sqlValue(longestMessage.id),
+            author_name:
+              sqlValue(longestMessage.author_name) || "unknown",
+            length: asNumber(longestMessage.length),
+            content: sqlValue(longestMessage.content),
+          }
+        : null,
+    first_message:
+      firstMessage && sqlValue(firstMessage.id)
+        ? {
+            id: sqlValue(firstMessage.id),
+            timestamp: sqlValue(firstMessage.timestamp),
+            author_name: sqlValue(firstMessage.author_name) || "unknown",
+            content: sqlValue(firstMessage.content),
+          }
+        : null,
+    last_message:
+      lastMessage && sqlValue(lastMessage.id)
+        ? {
+            id: sqlValue(lastMessage.id),
+            timestamp: sqlValue(lastMessage.timestamp),
+            author_name: sqlValue(lastMessage.author_name) || "unknown",
+            content: sqlValue(lastMessage.content),
+          }
+        : null,
+    activity: activityRows,
+    clock: clockRows,
+    top_authors: facetQuery(
+      db,
+      "author",
+      filter.from,
+      filter.where,
+      filter.params
+    ).slice(0, 10),
+    top_channels: facetQuery(
+      db,
+      "channel",
+      filter.from,
+      filter.where,
+      filter.params
+    ).slice(0, 10),
+    attachment_types: attachmentTypes.map((row) => ({
+      type: sqlValue(row.type) || "unknown",
+      count: asNumber(row.count),
+    })),
+    top_reactions: topReactions.map((row) => ({
+      emoji: sqlValue(row.emoji) || "unknown",
+      emoji_id: sqlValue(row.emoji_id) || null,
+      count: asNumber(row.count),
+    })),
+    top_domains: topDomains.map((row) => ({
+      domain: sqlValue(row.domain) || "unknown",
+      count: asNumber(row.count),
+    })),
+    top_words: topWords.map((row) => ({
+      word: sqlValue(row.word) || "unknown",
+      count: asNumber(row.count),
+    })),
+    length_buckets: lengthBuckets,
+  };
+  lruSet(statsCache, cacheKey, result);
+  return result;
 }
 
 function round1(value: number): number {
   return Math.round(value * 10) / 10;
+}
+
+export interface CheckpointOptions {
+  year?: number;
+  author?: string;
+}
+
+interface AuthorProfile {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+}
+
+function lookupAuthorProfile(
+  db: DatabaseSync,
+  authorId: string
+): AuthorProfile | null {
+  if (!authorId) return null;
+  const row = db
+    .prepare(
+      `SELECT author_name,
+              author_global_name,
+              json_extract(raw, '$.author.avatar_url') AS avatar_url
+       FROM messages
+       WHERE author_id = ?
+       ORDER BY timestamp DESC, id DESC
+       LIMIT 1`
+    )
+    .get(authorId) as
+    | {
+        author_name?: string | null;
+        author_global_name?: string | null;
+        avatar_url?: string | null;
+      }
+    | undefined;
+  if (!row) return null;
+  const username = sqlValue(row.author_name) || authorId;
+  const displayName = sqlValue(row.author_global_name) || username;
+  return {
+    id: authorId,
+    username,
+    display_name: displayName,
+    avatar_url: httpUrl(row.avatar_url),
+  };
+}
+
+function countAuthorMessages(
+  db: DatabaseSync,
+  authorId: string,
+  scopeFilter: SqlFilter
+): number {
+  const row = db
+    .prepare(
+      `SELECT COUNT(*) AS count
+       FROM ${scopeFilter.from}
+       ${scopeFilter.where ? `${scopeFilter.where} AND` : "WHERE"} m.author_id = ?`
+    )
+    .get(...scopeFilter.params, authorId) as { count?: number } | undefined;
+  return asNumber(row?.count);
+}
+
+function buildCheckpointAuthor(
+  db: DatabaseSync,
+  authorId: string,
+  count: number,
+  denominator: number
+): CheckpointAuthor {
+  const profile = lookupAuthorProfile(db, authorId);
+  return {
+    id: authorId,
+    username: profile?.username ?? authorId,
+    display_name: profile?.display_name ?? authorId,
+    avatar_url: profile?.avatar_url ?? null,
+    count,
+    share: denominator > 0 ? count / denominator : 0,
+  };
+}
+
+function buildMonthlySeries(
+  activity: Array<{ day: string; count: number }>,
+  year: number | null,
+  total: number
+): CheckpointMonthlyPoint[] {
+  if (total === 0) return [];
+  const counts = new Map<string, number>();
+  for (const row of activity) {
+    if (row.day.length < 7) continue;
+    const month = row.day.slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(month)) continue;
+    counts.set(month, (counts.get(month) ?? 0) + row.count);
+  }
+  if (year !== null) {
+    const series: CheckpointMonthlyPoint[] = [];
+    for (let month = 1; month <= 12; month += 1) {
+      const key = `${year}-${String(month).padStart(2, "0")}`;
+      series.push({ month: key, count: counts.get(key) ?? 0 });
+    }
+    return series;
+  }
+  return [...counts.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([month, count]) => ({ month, count }));
+}
+
+function toHighlightMessage(
+  row: Record<string, unknown> | undefined
+): CheckpointHighlightMessage | null {
+  if (!row) return null;
+  const id = sqlValue(row.id);
+  if (!id) return null;
+  const displayName =
+    sqlValue(row.author_global_name) ||
+    sqlValue(row.author_name) ||
+    sqlValue(row.author_id) ||
+    "unknown";
+  return {
+    id,
+    timestamp: sqlValue(row.timestamp),
+    author_id: sqlValue(row.author_id) || null,
+    author_name: displayName,
+    length: asNumber(row.length),
+    content: sqlValue(row.content),
+  };
+}
+
+function classifyCheckpointArchetype(
+  stats: ExportStats,
+  codeRate: number,
+  topAuthorShare: number
+): CheckpointArchetype | null {
+  if (stats.total <= 0) return null;
+
+  if (stats.night_share >= 0.25) {
+    return {
+      id: "night-owl",
+      title: "Night Owl",
+      icon: "Moon",
+      evidence: `${Math.round(stats.night_share * 100)}% posted between 00:00–06:00 UTC`,
+      metric_key: "night_share",
+      metric_value: stats.night_share,
+    };
+  }
+  if (codeRate >= 0.08) {
+    return {
+      id: "code-crafter",
+      title: "Code Crafter",
+      icon: "Code2",
+      evidence: `${Math.round(codeRate * 100)}% of messages include code blocks`,
+      metric_key: "code_rate",
+      metric_value: codeRate,
+    };
+  }
+  if (stats.link_rate >= 0.2) {
+    return {
+      id: "link-curator",
+      title: "Link Curator",
+      icon: "Link2",
+      evidence: `${Math.round(stats.link_rate * 100)}% of messages share links`,
+      metric_key: "link_rate",
+      metric_value: stats.link_rate,
+    };
+  }
+  if (stats.attachment_rate >= 0.25) {
+    return {
+      id: "media-vault",
+      title: "Media Vault",
+      icon: "Image",
+      evidence: `${Math.round(stats.attachment_rate * 100)}% of messages include attachments`,
+      metric_key: "attachment_rate",
+      metric_value: stats.attachment_rate,
+    };
+  }
+  if (stats.reply_rate >= 0.3) {
+    return {
+      id: "thread-starter",
+      title: "Thread Starter",
+      icon: "Reply",
+      evidence: `${Math.round(stats.reply_rate * 100)}% of messages are direct replies`,
+      metric_key: "reply_rate",
+      metric_value: stats.reply_rate,
+    };
+  }
+  if (stats.average_length >= 160) {
+    return {
+      id: "essayist",
+      title: "Essayist",
+      icon: "FileText",
+      evidence: `Average message runs ${Math.round(stats.average_length)} characters`,
+      metric_key: "average_length",
+      metric_value: stats.average_length,
+    };
+  }
+  if (stats.authors >= 5 && topAuthorShare <= 0.5) {
+    return {
+      id: "town-square",
+      title: "Town Square",
+      icon: "MessagesSquare",
+      evidence: `${stats.authors} voices sharing the floor`,
+      metric_key: "authors",
+      metric_value: stats.authors,
+    };
+  }
+  return {
+    id: "steady-signal",
+    title: "Steady Signal",
+    icon: "Activity",
+    evidence: `${stats.messages_per_active_day.toFixed(1)} messages per active day across ${stats.active_days} ${stats.active_days === 1 ? "day" : "days"}`,
+    metric_key: "messages_per_active_day",
+    metric_value: stats.messages_per_active_day,
+  };
+}
+
+export function queryCheckpoint(
+  id: string,
+  options: CheckpointOptions = {}
+): CheckpointData | null {
+  const record = records.get(id);
+  if (!record || record.status !== "ready") return null;
+
+  const year =
+    typeof options.year === "number" &&
+    Number.isInteger(options.year) &&
+    options.year >= 1000 &&
+    options.year <= 9999
+      ? options.year
+      : null;
+  const author = options.author?.trim() || null;
+
+  const cacheKey = `${id}:${record.modified_at}:${year ?? "all"}:${author ?? "all"}`;
+  const cached = checkpointCache.get(cacheKey);
+  if (cached) {
+    lruSet(checkpointCache, cacheKey, cached);
+    return cached;
+  }
+
+  // Use T00:00:00 (not .000Z) so exact-midnight +00:00 timestamps sort >= from.
+  const yearFilters: ExportFilters =
+    year !== null
+      ? {
+          from: `${year}-01-01T00:00:00`,
+          to: `${year}-12-31T23:59:59.999Z`,
+        }
+      : {};
+  const filters: ExportFilters = author
+    ? { ...yearFilters, author }
+    : yearFilters;
+
+  const stats = queryStats(id, filters);
+  if (!stats) return null;
+
+  const db = openIndex(record.indexPath);
+  const yearSqlFilter = buildFilter(yearFilters, false);
+  const filter = buildFilter(filters, false);
+
+  // 1. Available calendar years across the full archive (unfiltered).
+  const yearRows = db
+    .prepare(
+      `SELECT DISTINCT substr(timestamp, 1, 4) AS year
+       FROM messages
+       WHERE length(timestamp) >= 4
+         AND substr(timestamp, 1, 4) GLOB '[0-9][0-9][0-9][0-9]'
+       ORDER BY year DESC`
+    )
+    .all() as Array<{ year?: string }>;
+  const availableYears = yearRows
+    .map((row) => Number.parseInt(sqlValue(row.year), 10))
+    .filter((value) => Number.isInteger(value));
+
+  // 2. Code and media ratios for the filtered scope.
+  const ratioRow = db
+    .prepare(
+      `SELECT SUM(m.has_code) AS code_messages,
+              SUM(CASE WHEN m.has_image = 1 OR m.has_video = 1 THEN 1 ELSE 0 END) AS media_messages
+       FROM ${filter.from}${filter.where}`
+    )
+    .get(...filter.params) as
+    | { code_messages?: number; media_messages?: number }
+    | undefined;
+  const codeMessages = asNumber(ratioRow?.code_messages);
+  const mediaMessages = asNumber(ratioRow?.media_messages);
+  const codeRate = stats.total > 0 ? codeMessages / stats.total : 0;
+  const mediaRate = stats.total > 0 ? mediaMessages / stats.total : 0;
+
+  // 3. Top 5 authors with display names and avatar URLs (via index lookups).
+  const topAuthorRows = db
+    .prepare(
+      `SELECT m.author_id AS id,
+              COUNT(*) AS count
+       FROM ${filter.from}
+       ${filter.where ? `${filter.where} AND` : "WHERE"} COALESCE(m.author_id, '') <> ''
+       GROUP BY m.author_id
+       ORDER BY count DESC, m.author_id ASC
+       LIMIT 5`
+    )
+    .all(...filter.params) as Array<{ id?: string; count?: number }>;
+  const topAuthorsRich: CheckpointAuthor[] = topAuthorRows
+    .map((row) => ({
+      id: sqlValue(row.id),
+      count: asNumber(row.count),
+    }))
+    .filter((row) => row.id)
+    .map((row) => buildCheckpointAuthor(db, row.id, row.count, stats.total));
+
+  // 4. Scope total, focus author rank & share when author-focused.
+  let scopeTotal = stats.total;
+  let authorShare: number | null = null;
+  let focusAuthor: CheckpointFocusAuthor | null = null;
+  if (author) {
+    const scopeRow = db
+      .prepare(
+        `SELECT COUNT(*) AS total
+         FROM ${yearSqlFilter.from}${yearSqlFilter.where}`
+      )
+      .get(...yearSqlFilter.params) as { total?: number } | undefined;
+    scopeTotal = asNumber(scopeRow?.total);
+    authorShare = scopeTotal > 0 ? stats.total / scopeTotal : 0;
+
+    const profile = lookupAuthorProfile(db, author);
+    if (profile || stats.total > 0) {
+      let rank: number | null = null;
+      if (stats.total > 0) {
+        const rankRow = db
+          .prepare(
+            `SELECT COUNT(*) AS ahead
+             FROM (
+               SELECT m.author_id, COUNT(*) AS cnt
+               FROM ${yearSqlFilter.from}
+               ${yearSqlFilter.where ? `${yearSqlFilter.where} AND` : "WHERE"} COALESCE(m.author_id, '') <> ''
+               GROUP BY m.author_id
+               HAVING cnt > ? OR (cnt = ? AND m.author_id < ?)
+             )`
+          )
+          .get(...yearSqlFilter.params, stats.total, stats.total, author) as
+          | { ahead?: number }
+          | undefined;
+        rank = asNumber(rankRow?.ahead) + 1;
+      }
+      focusAuthor = {
+        id: author,
+        username: profile?.username ?? author,
+        display_name: profile?.display_name ?? author,
+        avatar_url: profile?.avatar_url ?? null,
+        count: stats.total,
+        share: authorShare,
+        rank,
+      };
+    }
+  }
+
+  // 5. Top reply pair ("duo") or focused author's top "sidekick".
+  let topSidekick: CheckpointSidekick | null = null;
+  if (author) {
+    const sidekickRow = db
+      .prepare(
+        `SELECT
+           CASE WHEN m.author_id = ? THEN t.author_id ELSE m.author_id END AS partner_id,
+           SUM(CASE WHEN m.author_id = ? THEN 1 ELSE 0 END) AS sent,
+           SUM(CASE WHEN t.author_id = ? THEN 1 ELSE 0 END) AS received,
+           COUNT(*) AS total
+         FROM ${yearSqlFilter.from}
+         JOIN messages t ON t.id = m.reply_to_id
+         ${yearSqlFilter.where ? `${yearSqlFilter.where} AND` : "WHERE"}
+           COALESCE(m.reply_to_id, '') <> ''
+           AND COALESCE(m.author_id, '') <> ''
+           AND COALESCE(t.author_id, '') <> ''
+           AND m.author_id <> t.author_id
+           AND (m.author_id = ? OR t.author_id = ?)
+         GROUP BY partner_id
+         ORDER BY total DESC, sent DESC, partner_id ASC
+         LIMIT 1`
+      )
+      .get(
+        author,
+        author,
+        author,
+        ...yearSqlFilter.params,
+        author,
+        author
+      ) as
+      | {
+          partner_id?: string;
+          sent?: number;
+          received?: number;
+          total?: number;
+        }
+      | undefined;
+
+    const partnerId = sqlValue(sidekickRow?.partner_id);
+    if (partnerId && asNumber(sidekickRow?.total) > 0) {
+      const partnerCount = countAuthorMessages(db, partnerId, yearSqlFilter);
+      topSidekick = {
+        mode: "sidekick",
+        primary: buildCheckpointAuthor(db, author, stats.total, scopeTotal),
+        partner: buildCheckpointAuthor(db, partnerId, partnerCount, scopeTotal),
+        sent: asNumber(sidekickRow?.sent),
+        received: asNumber(sidekickRow?.received),
+        total: asNumber(sidekickRow?.total),
+      };
+    }
+  } else {
+    const duoRow = db
+      .prepare(
+        `SELECT
+           CASE WHEN m.author_id < t.author_id THEN m.author_id ELSE t.author_id END AS a_id,
+           CASE WHEN m.author_id < t.author_id THEN t.author_id ELSE m.author_id END AS b_id,
+           SUM(CASE WHEN m.author_id < t.author_id THEN 1 ELSE 0 END) AS a_to_b,
+           SUM(CASE WHEN m.author_id > t.author_id THEN 1 ELSE 0 END) AS b_to_a,
+           COUNT(*) AS total
+         FROM ${filter.from}
+         JOIN messages t ON t.id = m.reply_to_id
+         ${filter.where ? `${filter.where} AND` : "WHERE"}
+           COALESCE(m.reply_to_id, '') <> ''
+           AND COALESCE(m.author_id, '') <> ''
+           AND COALESCE(t.author_id, '') <> ''
+           AND m.author_id <> t.author_id
+         GROUP BY a_id, b_id
+         ORDER BY total DESC, a_id ASC, b_id ASC
+         LIMIT 1`
+      )
+      .get(...filter.params) as
+      | {
+          a_id?: string;
+          b_id?: string;
+          a_to_b?: number;
+          b_to_a?: number;
+          total?: number;
+        }
+      | undefined;
+
+    const aId = sqlValue(duoRow?.a_id);
+    const bId = sqlValue(duoRow?.b_id);
+    const pairTotal = asNumber(duoRow?.total);
+    if (aId && bId && pairTotal > 0) {
+      const aToB = asNumber(duoRow?.a_to_b);
+      const bToA = asNumber(duoRow?.b_to_a);
+      const primaryIsA = aToB >= bToA;
+      const primaryId = primaryIsA ? aId : bId;
+      const partnerId = primaryIsA ? bId : aId;
+      const primaryCount = countAuthorMessages(db, primaryId, filter);
+      const partnerCount = countAuthorMessages(db, partnerId, filter);
+      topSidekick = {
+        mode: "duo",
+        primary: buildCheckpointAuthor(db, primaryId, primaryCount, stats.total),
+        partner: buildCheckpointAuthor(db, partnerId, partnerCount, stats.total),
+        sent: primaryIsA ? aToB : bToA,
+        received: primaryIsA ? bToA : aToB,
+        total: pairTotal,
+      };
+    }
+  }
+
+  // 6. Highlight messages (longest requires non-whitespace text; includes timestamp).
+  const highlightCols =
+    "m.id AS id, m.timestamp AS timestamp, m.author_id AS author_id, m.author_name AS author_name, m.author_global_name AS author_global_name, substr(m.content, 1, 220) AS content, length(m.content) AS length";
+  const longestRow = db
+    .prepare(
+      `SELECT ${highlightCols}
+       FROM ${filter.from}
+       ${filter.where ? `${filter.where} AND` : "WHERE"} length(trim(m.content)) > 0
+       ORDER BY length(m.content) DESC, m.timestamp DESC, m.id DESC
+       LIMIT 1`
+    )
+    .get(...filter.params) as Record<string, unknown> | undefined;
+  const firstRow = db
+    .prepare(
+      `SELECT ${highlightCols}
+       FROM ${filter.from}${filter.where}
+       ORDER BY m.timestamp ASC, m.id ASC
+       LIMIT 1`
+    )
+    .get(...filter.params) as Record<string, unknown> | undefined;
+  const lastRow = db
+    .prepare(
+      `SELECT ${highlightCols}
+       FROM ${filter.from}${filter.where}
+       ORDER BY m.timestamp DESC, m.id DESC
+       LIMIT 1`
+    )
+    .get(...filter.params) as Record<string, unknown> | undefined;
+
+  const topAuthorShare = topAuthorsRich[0]?.share ?? 0;
+  const result: CheckpointData = {
+    year,
+    available_years: availableYears,
+    scope_total: scopeTotal,
+    author_share: authorShare,
+    focus_author: focusAuthor,
+    stats,
+    code_messages: codeMessages,
+    code_rate: codeRate,
+    media_messages: mediaMessages,
+    media_rate: mediaRate,
+    top_authors_rich: topAuthorsRich,
+    top_sidekick: topSidekick,
+    monthly_series: buildMonthlySeries(stats.activity, year, stats.total),
+    highlights: {
+      longest: toHighlightMessage(longestRow),
+      first: toHighlightMessage(firstRow),
+      last: toHighlightMessage(lastRow),
+    },
+    archetype: classifyCheckpointArchetype(stats, codeRate, topAuthorShare),
+  };
+
+  lruSet(checkpointCache, cacheKey, result);
+  return result;
 }

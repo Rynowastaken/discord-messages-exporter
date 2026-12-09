@@ -22,6 +22,8 @@ export default function useJobs() {
 
   const mounted = useRef(true);
   const selectedRef = useRef<string | null>(null);
+  const jobsSignatureRef = useRef<string>("");
+  const hasActiveRef = useRef(false);
 
   useEffect(() => {
     mounted.current = true;
@@ -39,7 +41,12 @@ export default function useJobs() {
       const status = await api.status();
       if (!mounted.current) return;
       const nextJobs = status.jobs ?? [];
-      setJobs(nextJobs);
+      const nextSig = JSON.stringify(nextJobs);
+      if (nextSig !== jobsSignatureRef.current) {
+        jobsSignatureRef.current = nextSig;
+        setJobs(nextJobs);
+      }
+      hasActiveRef.current = nextJobs.some((item) => isActive(item.status));
       setServerToken(Boolean(status.server_token));
       setServerTokenIsBot(Boolean(status.server_token_is_bot));
       setTokenSource(status.token_source ?? "none");
@@ -65,11 +72,35 @@ export default function useJobs() {
   }, []);
 
   useEffect(() => {
-    void refresh();
-    const timer = setInterval(() => {
-      void refresh();
-    }, 2000);
-    return () => clearInterval(timer);
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    let cancelled = false;
+
+    const schedule = () => {
+      if (cancelled || document.hidden) return;
+      const delay = hasActiveRef.current ? 2000 : 10000;
+      timer = setTimeout(async () => {
+        await refresh();
+        schedule();
+      }, delay);
+    };
+
+    const onVisibility = () => {
+      if (timer) {
+        clearTimeout(timer);
+        timer = null;
+      }
+      if (!document.hidden && !cancelled) {
+        void refresh().finally(schedule);
+      }
+    };
+
+    void refresh().finally(schedule);
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer) clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [refresh]);
 
   useEffect(() => {

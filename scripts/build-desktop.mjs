@@ -58,12 +58,18 @@ cpSync(webDist, join(appDir, "web-dist"), { recursive: true });
 
 // Keep the target-triple name around for tooling that expects it, but the
 // desktop shell starts the packaged Node runtime directly from resources.
-const rustc = execFileSync("rustc", ["-vV"], { encoding: "utf8" });
-const host = rustc
-  .split("\n")
-  .find((line) => line.startsWith("host: "))
-  ?.slice("host: ".length)
-  .trim();
+let host = "";
+try {
+  const rustc = execFileSync("rustc", ["-vV"], { encoding: "utf8" });
+  host =
+    rustc
+      .split("\n")
+      .find((line) => line.startsWith("host: "))
+      ?.slice("host: ".length)
+      .trim() ?? "";
+} catch {
+  // rustc is optional when only preparing Node desktop resources.
+}
 console.log(
   `desktop resources ready in ${appDir}${host ? ` (${host})` : ""}`
 );

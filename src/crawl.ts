@@ -6,7 +6,16 @@
  * tile time exactly. Completion markers under ``done/`` make a re-run resume
  * rather than restart.
  */
-import { access, appendFile, mkdir, readFile, rename, writeFile } from "node:fs/promises";
+import {
+  access,
+  appendFile,
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  writeFile,
+} from "node:fs/promises";
 import { join } from "node:path";
 import {
   DiscordClient,
@@ -109,7 +118,8 @@ export class Crawler {
   private readonly pagesDir: string;
   private readonly doneDir: string;
   private readonly errorsPath: string;
-  private readonly ranges: Array<[bigint, bigint]>;
+  private ranges: Array<[bigint, bigint]>;
+  private readonly completedRanges = new Set<number>();
   private readonly stats = new CrawlStats();
   private fatal = false;
 
@@ -178,6 +188,15 @@ export class Crawler {
             "use a different work directory or delete it to start over"
         );
       }
+      // Preserve the original hiId partition on resume so range boundaries do not shift.
+      if (previous.hiId && previous.hiId !== manifest.hiId) {
+        this.ranges = splitRanges(
+          BigInt(previous.loId!),
+          BigInt(previous.hiId),
+          manifest.ranges
+        );
+        this.stats.rangesTotal = this.ranges.length;
+      }
       return;
     }
     const tmpPath = `${manifestPath}.tmp`;
@@ -189,66 +208,99 @@ export class Crawler {
     return join(this.doneDir, `${pad(index)}.done`);
   }
 
+  private async cleanRangePages(index: number): Promise<void> {
+    const prefix = `r${pad(index)}_`;
+    let entries: string[];
+    try {
+      entries = await readdir(this.pagesDir);
+    } catch {
+      return;
+    }
+    await Promise.all(
+      entries
+        .filter((name) => name.startsWith(prefix))
+        .map((name) => rm(join(this.pagesDir, name), { force: true }))
+    );
+  }
+
   private async runRange(index: number, lo: bigint, hi: bigint): Promise<void> {
-    if (await exists(this.donePath(index))) return;
+    if (this.completedRanges.has(index)) return;
+    await this.cleanRangePages(index);
 
     let before: bigint | null = hi;
-    let sequence = 0;
+    let pagesFetched = 0;
+    let pagesWritten = 0;
     let matched = 0;
     let scanned = 0;
+    const includeAttachments = this.config.includeAttachments !== false;
     for (;;) {
+      if (this.stopSignal.isSet() || this.fatal) return;
       const batch: DiscordMessage[] = await this.client.messagesBefore(
         this.config.channelId,
         before,
-        100
+        100,
+        this.stopSignal.signal
       );
       if (!batch.length) break;
-      const ids = batch.map((message) => toSnowflake(message.id));
-      const kept = batch.filter((_, position) => ids[position] >= lo);
-      const keptIds = ids.filter((id) => id >= lo);
-      const hits = kept
-        .filter((message) => {
-          if (this.config.authorId === null) return true;
-          return message.author?.id === this.config.authorId;
-        })
-        .map((message) =>
-          slimMessage(message, {
-            includeAttachments: this.config.includeAttachments !== false,
-          })
-        );
-      sequence += 1;
-      matched += hits.length;
-      scanned += keptIds.length;
 
-      const path = join(
-        this.pagesDir,
-        `r${pad(index)}_${pad(sequence)}.json`
-      );
-      const tmp = `${path}.tmp`;
-      await writeFile(tmp, JSON.stringify(hits), "utf8");
-      await rename(tmp, path);
+      let keptCount = 0;
+      let oldest = 0n;
+      const hits = [];
+      for (let i = 0; i < batch.length; i += 1) {
+        const message = batch[i];
+        const id = toSnowflake(message.id);
+        oldest = id;
+        if (id < lo) continue;
+        keptCount += 1;
+        if (
+          this.config.authorId === null ||
+          message.author?.id === this.config.authorId
+        ) {
+          hits.push(slimMessage(message, { includeAttachments }));
+        }
+      }
+
+      pagesFetched += 1;
+      matched += hits.length;
+      scanned += keptCount;
+
+      if (hits.length > 0) {
+        pagesWritten += 1;
+        const path = join(
+          this.pagesDir,
+          `r${pad(index)}_${pad(pagesWritten)}.json`
+        );
+        const tmp = `${path}.tmp`;
+        await writeFile(tmp, JSON.stringify(hits), "utf8");
+        await rename(tmp, path);
+      }
 
       this.stats.pages += 1;
-      this.stats.messagesScanned += keptIds.length;
+      this.stats.messagesScanned += keptCount;
       this.stats.messagesMatched += hits.length;
 
-      const oldest = ids[ids.length - 1];
       if (oldest <= lo || batch.length < 100) break;
       before = oldest;
     }
 
+    if (this.stopSignal.isSet() || this.fatal) return;
+    const doneFile = this.donePath(index);
+    const doneTmp = `${doneFile}.tmp`;
     await writeFile(
-      this.donePath(index),
+      doneTmp,
       JSON.stringify({
         index,
         lo: String(lo),
         hi: String(hi),
-        pages: sequence,
+        pages: pagesFetched,
         scanned,
         matched,
       }),
       "utf8"
     );
+    await rename(doneTmp, doneFile);
+    this.completedRanges.add(index);
+    this.stats.rangesDone = this.completedRanges.size;
   }
 
   private async recordError(
@@ -264,13 +316,17 @@ export class Crawler {
     await appendFile(this.errorsPath, message + "\n", "utf8");
   }
 
-  private async worker(queue: WorkItem[]): Promise<void> {
+  private async worker(
+    _queue: WorkItem[],
+    next: () => WorkItem | undefined
+  ): Promise<void> {
     while (!this.stopSignal.isSet() && !this.fatal) {
-      const item = queue.shift();
+      const item = next();
       if (!item) return;
       try {
         await this.runRange(item.index, item.lo, item.hi);
       } catch (err) {
+        if (this.stopSignal.isSet()) return;
         if (err instanceof DiscordError && [401, 403, 404].includes(err.status)) {
           if (!this.fatal) {
             this.stats.errors.push(
@@ -301,20 +357,19 @@ export class Crawler {
         this.stats.pages += pages;
         this.stats.messagesScanned += Number(marker.scanned ?? 0);
         this.stats.messagesMatched += Number(marker.matched ?? 0);
+        this.completedRanges.add(index);
       } catch {
-        // A corrupt marker simply leaves that range to be retried.
+        // Remove corrupt marker so the range is actually retried.
+        await rm(path, { force: true });
       }
     }
     this.stats.pagesSeeded = seededPages;
+    this.stats.rangesDone = this.completedRanges.size;
   }
 
-  private async tick(started: number): Promise<void> {
+  private tick(started: number): void {
     this.stats.elapsed = (performance.now() - started) / 1000;
-    let done = 0;
-    for (let index = 0; index < this.ranges.length; index += 1) {
-      if (await exists(this.donePath(index))) done += 1;
-    }
-    this.stats.rangesDone = done;
+    this.stats.rangesDone = this.completedRanges.size;
     this.stats.rateLimited = this.client.rateLimited;
     this.progress?.(this.stats);
   }
@@ -328,8 +383,10 @@ export class Crawler {
     const queue: WorkItem[] = [];
     for (let index = 0; index < this.ranges.length; index += 1) {
       const [lo, hi] = this.ranges[index];
-      if (!(await exists(this.donePath(index)))) queue.push({ index, lo, hi });
+      if (!this.completedRanges.has(index)) queue.push({ index, lo, hi });
     }
+    let queueCursor = 0;
+    const nextItem = (): WorkItem | undefined => queue[queueCursor++];
 
     const started = performance.now();
     let finished = false;
@@ -340,14 +397,14 @@ export class Crawler {
         if (finished) break;
         if (performance.now() - lastTick >= this.progressInterval * 1000) {
           lastTick = performance.now();
-          await this.tick(started);
+          this.tick(started);
         }
       }
     })();
 
     const workers = Array.from(
       { length: Math.max(1, this.config.workers ?? 8) },
-      () => this.worker(queue)
+      () => this.worker(queue, nextItem)
     );
     let workerFailure: unknown = null;
     try {
@@ -358,7 +415,7 @@ export class Crawler {
     finished = true;
     await progressTask;
     if (workerFailure) throw workerFailure;
-    await this.tick(started);
+    this.tick(started);
 
     const report: CrawlReport = { stats: this.stats, empty: false };
     const complete =
@@ -451,16 +508,26 @@ export async function discoverAuthor(
     sortOrder: "asc",
     offset: 0,
   });
+  const totalResults = earliest.total_results ?? null;
+  const first = earliest.messages?.[0]?.[0];
+  if (!totalResults) {
+    return {
+      totalResults,
+      firstTimestamp: first?.timestamp ?? null,
+      firstId: first?.id ?? null,
+      lastTimestamp: null,
+      lastId: null,
+    };
+  }
   const latest = await client.search(guildId, {
     channelId,
     authorId,
     sortOrder: "desc",
     offset: 0,
   });
-  const first = earliest.messages?.[0]?.[0];
   const last = latest.messages?.[0]?.[0];
   return {
-    totalResults: earliest.total_results ?? null,
+    totalResults,
     firstTimestamp: first?.timestamp ?? null,
     firstId: first?.id ?? null,
     lastTimestamp: last?.timestamp ?? null,

@@ -173,6 +173,7 @@ export default function ExportForm({
   const [memberQuery, setMemberQuery] = useState("");
   const [selectedUser, setSelectedUser] = useState<UserOption | null>(null);
   const [userOpen, setUserOpen] = useState(false);
+  const [userActiveIndex, setUserActiveIndex] = useState(0);
   const [userPlacement, setUserPlacement] = useState<"top" | "bottom">("bottom");
   const channelRef = useRef<HTMLInputElement>(null);
   const authorRef = useRef<HTMLInputElement>(null);
@@ -690,11 +691,12 @@ export default function ExportForm({
   }
 
   function chooseChannel(value: string) {
-    setFields((current) => ({ ...current, channel: value }));
+    setFields((current) => ({ ...current, channel: value, author: "" }));
     setSelectedUser(null);
     setMemberQuery("");
     setMembers([]);
     setUserOpen(false);
+    setUserActiveIndex(0);
     setStarted(false);
     setFormError(null);
     setLookup(null);
@@ -855,7 +857,12 @@ export default function ExportForm({
           </header>
 
           {!tokenUsable ? (
-            <div className="export-connection" id="connection-state">
+            <div
+              className="export-connection"
+              id="connection-state"
+              ref={connectionRef}
+              tabIndex={-1}
+            >
               <span className="connection-icon" aria-hidden="true">
                 <KeyRound size={17} strokeWidth={1.5} />
               </span>
@@ -942,7 +949,11 @@ export default function ExportForm({
                 <p>
                   {showManual
                     ? "Paste the numeric IDs for this scope."
-                    : "Pick a server, then a channel, then a person."}
+                    : mode === "server"
+                      ? "Pick a server to export every text channel."
+                      : mode === "channel"
+                        ? "Pick a server, then a channel."
+                        : "Pick a server, then a channel, then a person."}
                 </p>
               </div>
             </div>
@@ -1172,15 +1183,35 @@ export default function ExportForm({
                             onFocus={openUsers}
                             onChange={(event) => {
                               setMemberQuery(event.target.value);
+                              setUserActiveIndex(0);
                               openUsers();
                             }}
                             onKeyDown={(event) => {
-                              if (
+                              if (event.key === "ArrowDown" && filteredMembers.length) {
+                                event.preventDefault();
+                                if (!userOpen) openUsers();
+                                setUserActiveIndex((current) =>
+                                  Math.min(filteredMembers.length - 1, current + 1)
+                                );
+                              } else if (event.key === "ArrowUp" && filteredMembers.length) {
+                                event.preventDefault();
+                                setUserActiveIndex((current) => Math.max(0, current - 1));
+                              } else if (event.key === "Home" && filteredMembers.length) {
+                                event.preventDefault();
+                                setUserActiveIndex(0);
+                              } else if (event.key === "End" && filteredMembers.length) {
+                                event.preventDefault();
+                                setUserActiveIndex(filteredMembers.length - 1);
+                              } else if (
                                 event.key === "Enter" &&
                                 filteredMembers.length
                               ) {
                                 event.preventDefault();
-                                chooseUser(filteredMembers[0]);
+                                const target =
+                                  filteredMembers[
+                                    Math.min(userActiveIndex, filteredMembers.length - 1)
+                                  ];
+                                if (target) chooseUser(target);
                               } else if (event.key === "Escape") {
                                 setUserOpen(false);
                               }
@@ -1188,6 +1219,21 @@ export default function ExportForm({
                             role="combobox"
                             aria-expanded={showMemberList}
                             aria-controls="export-member-list"
+                            aria-activedescendant={
+                              showMemberList &&
+                              filteredMembers[
+                                Math.min(userActiveIndex, filteredMembers.length - 1)
+                              ]
+                                ? `export-member-${
+                                    filteredMembers[
+                                      Math.min(
+                                        userActiveIndex,
+                                        filteredMembers.length - 1
+                                      )
+                                    ].id
+                                  }`
+                                : undefined
+                            }
                             aria-autocomplete="list"
                             aria-required="true"
                           />
@@ -1199,13 +1245,26 @@ export default function ExportForm({
                               data-state="open"
                               data-placement={userPlacement}
                             >
-                              {filteredMembers.map((member) => (
+                              {filteredMembers.map((member, index) => {
+                                const isActiveOption =
+                                  index ===
+                                  Math.min(
+                                    userActiveIndex,
+                                    filteredMembers.length - 1
+                                  );
+                                return (
                                 <li key={member.id} role="presentation">
                                   <button
+                                    id={`export-member-${member.id}`}
                                     type="button"
                                     role="option"
-                                    aria-selected="false"
-                                    className="member-option"
+                                    aria-selected={isActiveOption}
+                                    className={`member-option${
+                                      isActiveOption
+                                        ? " member-option--active"
+                                        : ""
+                                    }`}
+                                    onMouseEnter={() => setUserActiveIndex(index)}
                                     onClick={() => chooseUser(member)}
                                   >
                                     <span className="member-option-main">
@@ -1222,7 +1281,8 @@ export default function ExportForm({
                                     </span>
                                   </button>
                                 </li>
-                              ))}
+                                );
+                              })}
                             </ul>
                           ) : null}
                         </div>

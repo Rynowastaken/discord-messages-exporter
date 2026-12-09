@@ -12,8 +12,9 @@ import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { extname, join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
-import { DEFAULT_USER_AGENT } from "../src/api.js";
-import { scanExportFile } from "../src/export-file.js";
+import { DEFAULT_USER_AGENT } from "./api.js";
+import { scanExportFile } from "./export-file.js";
+import { sleep } from "./util.js";
 
 export interface AttachmentDownloadStats {
   total: number;
@@ -97,7 +98,8 @@ function extensionFor(
   const fromName = extname(filename).toLowerCase();
   if (/^\.[a-z0-9]{1,8}$/.test(fromName)) return fromName;
   if (contentType) {
-    const mapped = EXTENSIONS[contentType.toLowerCase()];
+    const baseType = contentType.split(";", 1)[0].trim().toLowerCase();
+    const mapped = EXTENSIONS[baseType];
     if (mapped) return mapped;
   }
   return ".bin";
@@ -146,6 +148,12 @@ async function existsWithBytes(path: string): Promise<number | null> {
   }
 }
 
+class TransientHttpError extends Error {
+  constructor(readonly status: number, readonly retryAfterMs?: number) {
+    super(`HTTP ${status}`);
+  }
+}
+
 async function fetchToFile(
   url: string,
   tmpPath: string,
@@ -161,10 +169,19 @@ async function fetchToFile(
       : AbortSignal.timeout(60_000),
   });
   if (!response.ok || !response.body) {
+    await response.body?.cancel().catch(() => {});
+    if (response.status === 429 || response.status >= 500) {
+      const retryAfter = Number(response.headers.get("retry-after"));
+      throw new TransientHttpError(
+        response.status,
+        Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : undefined
+      );
+    }
     throw new Error(`HTTP ${response.status}`);
   }
   const declared = Number(response.headers.get("content-length"));
   if (Number.isFinite(declared) && declared > maxBytes) {
+    await response.body.cancel().catch(() => {});
     throw new Error("attachment exceeds the size limit");
   }
   let bytes = 0;
@@ -239,13 +256,17 @@ export async function downloadExportAttachments(
   };
   const finished = (): boolean => Boolean(signal?.aborted || isStopped?.());
   const queue = [...attachments.values()];
+  let queueCursor = 0;
 
   async function downloadOne(ref: AttachmentRef): Promise<void> {
     if (finished()) return;
     const file = fileNameFor(ref);
     const finalPath = join(outDir, file);
     const existing = await existsWithBytes(finalPath);
-    if (existing !== null) {
+    if (
+      existing !== null &&
+      (ref.expectedSize === null || existing === ref.expectedSize)
+    ) {
       stats.skipped += 1;
       manifest.files[ref.id] = {
         file,
@@ -264,35 +285,50 @@ export async function downloadExportAttachments(
 
     const tmpPath = `${finalPath}.part`;
     await rm(tmpPath, { force: true });
-    const sources = [ref.url, ref.proxyUrl].filter(
-      (value): value is string => Boolean(value)
-    );
+    const sources = [
+      ...new Set(
+        [ref.url, ref.proxyUrl].filter((value): value is string => Boolean(value))
+      ),
+    ];
     let lastError: unknown = null;
     for (const source of sources) {
-      if (finished()) break;
-      try {
-        const bytes = await fetchToFile(
-          source,
-          tmpPath,
-          maxBytes,
-          signal,
-          request
-        );
-        await rename(tmpPath, finalPath);
-        stats.downloaded += 1;
-        stats.bytes += bytes;
-        manifest.files[ref.id] = {
-          file,
-          filename: ref.filename,
-          content_type: ref.contentType,
-          size: bytes,
-        };
-        emit();
-        return;
-      } catch (err) {
-        lastError = err;
-        await rm(tmpPath, { force: true });
-        if (finished()) return;
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (finished()) break;
+        try {
+          const bytes = await fetchToFile(
+            source,
+            tmpPath,
+            maxBytes,
+            signal,
+            request
+          );
+          await rename(tmpPath, finalPath);
+          stats.downloaded += 1;
+          stats.bytes += bytes;
+          manifest.files[ref.id] = {
+            file,
+            filename: ref.filename,
+            content_type: ref.contentType,
+            size: bytes,
+          };
+          emit();
+          return;
+        } catch (err) {
+          lastError = err;
+          await rm(tmpPath, { force: true });
+          if (finished()) return;
+          const retryable =
+            err instanceof TransientHttpError ||
+            (err instanceof Error &&
+              !err.message.startsWith("HTTP ") &&
+              !err.message.includes("size limit"));
+          if (!retryable || attempt === 2) break;
+          const delayMs =
+            err instanceof TransientHttpError && err.retryAfterMs
+              ? err.retryAfterMs + Math.random() * 250
+              : 500 * 2 ** attempt * (0.5 + Math.random() * 0.5);
+          await sleep(delayMs, signal).catch(() => {});
+        }
       }
     }
     if (!finished()) {
@@ -312,7 +348,7 @@ export async function downloadExportAttachments(
       async () => {
         for (;;) {
           if (finished()) return;
-          const ref = queue.shift();
+          const ref = queue[queueCursor++];
           if (!ref) return;
           await downloadOne(ref);
         }

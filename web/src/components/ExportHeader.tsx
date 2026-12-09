@@ -6,7 +6,7 @@ import type { ExportSummary } from "../types";
 
 interface ExportHeaderProps {
   item: ExportSummary;
-  active: "messages" | "insights";
+  active: "messages" | "insights" | "checkpoint";
 }
 
 export default function ExportHeader({ item, active }: ExportHeaderProps) {
@@ -60,6 +60,12 @@ export default function ExportHeader({ item, active }: ExportHeaderProps) {
           aria-current={active === "insights" ? "page" : undefined}
         >
           Insights
+        </a>
+        <a
+          href={`${base}/checkpoint`}
+          aria-current={active === "checkpoint" ? "page" : undefined}
+        >
+          Checkpoint
         </a>
       </nav>
     </>

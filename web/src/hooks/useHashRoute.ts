@@ -5,7 +5,13 @@ export type Route =
   | { name: "export" }
   | { name: "explorer" }
   | { name: "messages"; exportId: string; query?: string }
-  | { name: "insights"; exportId: string };
+  | { name: "insights"; exportId: string }
+  | {
+      name: "checkpoint";
+      exportId: string;
+      year?: string;
+      author?: string;
+    };
 
 export function parseRoute(hash: string): Route {
   const raw = hash.replace(/^#\/?/, "");
@@ -38,13 +44,27 @@ export function parseRoute(hash: string): Route {
     if (parts[2] === "insights") {
       return { name: "insights", exportId: parts[1] };
     }
+    if (parts[2] === "checkpoint") {
+      const year = query.get("year") ?? undefined;
+      const author = query.get("author") ?? undefined;
+      return {
+        name: "checkpoint",
+        exportId: parts[1],
+        year: year && (/^\d{4}$/.test(year) || year === "all") ? year : undefined,
+        author: author || undefined,
+      };
+    }
   }
   return { name: "dashboard" };
 }
 
-export function navigate(path: string): void {
+export function navigate(path: string, replace = false): void {
   const next = path.startsWith("#") ? path : `#${path}`;
   if (window.location.hash === next) return;
+  if (replace) {
+    window.history.replaceState(null, "", next);
+    return;
+  }
   window.location.hash = next;
 }
 

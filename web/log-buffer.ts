@@ -27,7 +27,8 @@ const MAX_ENTRIES = 1200;
 const MAX_CHARS = 600_000;
 const MAX_MESSAGE_CHARS = 8000;
 
-const entries: LogEntry[] = [];
+let entries: LogEntry[] = [];
+let head = 0;
 let totalChars = 0;
 let installed = false;
 
@@ -39,11 +40,11 @@ const originals = {
 };
 
 const TOKEN_PATTERN =
-  /(?<![A-Za-z0-9_-])(?:mfa\.[A-Za-z0-9_-]{40,}|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g;
+  /(?<![A-Za-z0-9_-])(?:mfa\.[A-Za-z0-9_-]{40,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{6,7}\.[A-Za-z0-9_-]{20,})(?![A-Za-z0-9_-])/g;
 const AUTH_HEADER_PATTERN =
-  /(authorization\s*[:=]\s*)(?:bot\s+|bearer\s+)?[^\s,;]+/gi;
+  /(authorization["']?\s*[:=]\s*["']?)(?:bot\s+|bearer\s+)?[^\s,;'"}\]]+/gi;
 const KEY_VALUE_PATTERN =
-  /((?:discord[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|token|password|secret|api[_-]?key|client[_-]?secret)(?:["']?\s*[:=]\s*["']?))([A-Za-z0-9._~+/=-]{16,})/gi;
+  /((?:discord[_-]?token|auth[_-]?token|access[_-]?token|refresh[_-]?token|token|password|secret|api[_-]?key|client[_-]?secret)(?:["']?\s*[:=]\s*["']?))([A-Za-z0-9._~+/=-]{8,})/gi;
 const BEARER_PATTERN = /(bearer\s+)[A-Za-z0-9._~+/=-]{10,}/gi;
 
 export function redactLogText(value: string): string {
@@ -72,12 +73,17 @@ function formatArgs(args: unknown[]): string {
 
 function trimBuffer(): void {
   while (
-    entries.length > MAX_ENTRIES ||
-    (totalChars > MAX_CHARS && entries.length > 1)
+    entries.length - head > MAX_ENTRIES ||
+    (totalChars > MAX_CHARS && entries.length - head > 1)
   ) {
-    const removed = entries.shift();
+    const removed = entries[head];
+    head += 1;
     if (!removed) break;
     totalChars -= removed.message.length;
+  }
+  if (head >= 256 && head * 2 >= entries.length) {
+    entries = entries.slice(head);
+    head = 0;
   }
 }
 
@@ -97,20 +103,24 @@ export function installLogCapture(): void {
   installed = true;
 
   console.log = (...args: unknown[]) => {
-    recordLog("info", formatArgs(args));
-    originals.log(...args);
+    const redacted = redactLogText(formatArgs(args));
+    recordLog("info", redacted);
+    originals.log(redacted);
   };
   console.info = (...args: unknown[]) => {
-    recordLog("info", formatArgs(args));
-    originals.info(...args);
+    const redacted = redactLogText(formatArgs(args));
+    recordLog("info", redacted);
+    originals.info(redacted);
   };
   console.warn = (...args: unknown[]) => {
-    recordLog("warn", formatArgs(args));
-    originals.warn(...args);
+    const redacted = redactLogText(formatArgs(args));
+    recordLog("warn", redacted);
+    originals.warn(redacted);
   };
   console.error = (...args: unknown[]) => {
-    recordLog("error", formatArgs(args));
-    originals.error(...args);
+    const redacted = redactLogText(formatArgs(args));
+    recordLog("error", redacted);
+    originals.error(redacted);
   };
 
   process.on("uncaughtExceptionMonitor", (error) => {
@@ -153,10 +163,11 @@ export function buildLogDump(meta: LogDumpMeta): string {
     "",
     "Recent activity:",
   ];
-  if (!entries.length) {
+  if (entries.length - head <= 0) {
     header.push("(no entries captured)");
   } else {
-    for (const entry of entries) {
+    for (let index = head; index < entries.length; index += 1) {
+      const entry = entries[index];
       const lines = entry.message.split(/\r?\n/);
       header.push(
         `[${entry.at}] ${entry.level.toUpperCase().padEnd(5)} ${lines[0]}`

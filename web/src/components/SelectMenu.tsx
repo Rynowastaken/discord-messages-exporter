@@ -39,9 +39,16 @@ export default function SelectMenu({
   const [open, setOpen] = useState(false);
   const [placement, setPlacement] = useState<"top" | "bottom">("bottom");
   const wrapperRef = useRef<HTMLDivElement>(null);
+  const internalTriggerRef = useRef<HTMLButtonElement>(null);
+  const resolvedTriggerRef = triggerRef ?? internalTriggerRef;
   const menuRef = useRef<HTMLDivElement>(null);
   const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const typeaheadRef = useRef<{ query: string; timer: number | null }>({
+    query: "",
+    timer: null,
+  });
   const listId = `${id}-options`;
+  optionRefs.current.length = options.length;
 
   const selected = options.find((option) => option.value === value);
   const labelText = selected ? selected.label : value || placeholder;
@@ -75,7 +82,7 @@ export default function SelectMenu({
 
   function openMenu() {
     if (disabled || loading) return;
-    const rect = triggerRef?.current?.getBoundingClientRect();
+    const rect = resolvedTriggerRef.current?.getBoundingClientRect();
     if (rect) {
       const spaceBelow = window.innerHeight - rect.bottom;
       const spaceAbove = rect.top;
@@ -90,13 +97,13 @@ export default function SelectMenu({
 
   function close(focusTrigger = false) {
     setOpen(false);
-    if (focusTrigger) triggerRef?.current?.focus();
+    if (focusTrigger) resolvedTriggerRef.current?.focus();
   }
 
   function choose(option: SelectOption) {
     onChange(option.value);
     setOpen(false);
-    triggerRef?.current?.focus();
+    resolvedTriggerRef.current?.focus();
   }
 
   function onTriggerKeyDown(event: KeyboardEvent<HTMLButtonElement>) {
@@ -133,6 +140,26 @@ export default function SelectMenu({
     } else if ((event.key === "Enter" || event.key === " ") && index >= 0) {
       event.preventDefault();
       choose(options[index]);
+    } else if (
+      event.key.length === 1 &&
+      !event.ctrlKey &&
+      !event.metaKey &&
+      !event.altKey
+    ) {
+      const state = typeaheadRef.current;
+      if (state.timer !== null) window.clearTimeout(state.timer);
+      state.query += event.key.toLowerCase();
+      state.timer = window.setTimeout(() => {
+        state.query = "";
+        state.timer = null;
+      }, 500);
+      const match = options.findIndex((option) =>
+        option.label.toLowerCase().replace(/^#/, "").startsWith(state.query)
+      );
+      if (match >= 0) {
+        event.preventDefault();
+        focusOption(match);
+      }
     }
   }
 
@@ -145,7 +172,7 @@ export default function SelectMenu({
         <button
           type="button"
           id={id}
-          ref={triggerRef}
+          ref={resolvedTriggerRef}
           className="picker-trigger"
           aria-haspopup="listbox"
           aria-expanded={open}

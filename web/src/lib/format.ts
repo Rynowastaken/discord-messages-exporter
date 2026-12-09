@@ -1,8 +1,10 @@
+const NUMBER_FORMATTER = new Intl.NumberFormat("en-US");
+
 export function fmt(value: number | string | null | undefined): string {
   if (value === null || value === undefined) return "—";
   const number = Number(value);
   if (Number.isNaN(number)) return "—";
-  return number.toLocaleString("en-US");
+  return NUMBER_FORMATTER.format(number);
 }
 
 export function compact(value: number | string | null | undefined): string {

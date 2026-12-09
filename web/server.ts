@@ -17,7 +17,6 @@ import {
   createWriteStream,
   existsSync,
   realpathSync,
-  statSync,
 } from "node:fs";
 import {
   copyFile,
@@ -26,7 +25,9 @@ import {
   open,
   readFile,
   readdir,
+  realpath,
   rename,
+  stat,
 } from "node:fs/promises";
 import {
   createServer,
@@ -40,11 +41,14 @@ import { parseArgs } from "node:util";
 import { DIST_DIR, RUNS_DIR } from "./paths.js";
 import {
   clearStoredToken,
+  initTokenStorage,
   readStoredToken,
   tokenStorage,
   writeStoredToken,
 } from "./token-store.js";
 import {
+  closeExportCaches,
+  CONTENT_KINDS,
   discardImport,
   ensureIndexed,
   finalizeImport,
@@ -58,6 +62,7 @@ import {
   queryFacets,
   queryMessage,
   queryMessages,
+  queryCheckpoint,
   queryStats,
   refreshExports,
   reindexExport,
@@ -405,6 +410,7 @@ export class Job {
   private finalChannels = new Set<string>();
   private rangesRefreshing = false;
   private multiRefreshing = false;
+  private outputSizeBytes: number | null = null;
 
   constructor(payload: Json) {
     this.id = randomBytes(6).toString("hex");
@@ -554,19 +560,26 @@ export class Job {
         channelScanned = 0;
         const doneDir = join(this.channelWorkdir(channel.id), "done");
         try {
-          const names = await readdir(doneDir);
-          for (const name of names.filter((entry) => entry.endsWith(".done"))) {
-            try {
-              const marker = JSON.parse(
-                await readFile(join(doneDir, name), "utf8")
-              ) as Json;
-              channelDone += 1;
-              channelPages += asInt(marker.pages, 0, 0, 100_000_000);
-              channelMatched += asInt(marker.matched, 0, 0, 100_000_000);
-              channelScanned += asInt(marker.scanned, 0, 0, 100_000_000);
-            } catch {
-              // Skip a corrupt marker.
-            }
+          const names = (await readdir(doneDir)).filter((entry) =>
+            entry.endsWith(".done")
+          );
+          const markers = await Promise.all(
+            names.map(async (name) => {
+              try {
+                return JSON.parse(
+                  await readFile(join(doneDir, name), "utf8")
+                ) as Json;
+              } catch {
+                return null;
+              }
+            })
+          );
+          for (const marker of markers) {
+            if (!marker) continue;
+            channelDone += 1;
+            channelPages += asInt(marker.pages, 0, 0, 100_000_000);
+            channelMatched += asInt(marker.matched, 0, 0, 100_000_000);
+            channelScanned += asInt(marker.scanned, 0, 0, 100_000_000);
           }
         } catch {
           // No done directory yet.
@@ -619,17 +632,13 @@ export class Job {
     let output: Json | null = null;
     if (
       (this.status === "done" || this.status === "partial") &&
-      existsSync(this.outPath)
+      this.outputSizeBytes !== null
     ) {
-      try {
-        output = {
-          download_url: `/api/jobs/${this.id}/download`,
-          download_name: this.downloadName(),
-          size_bytes: statSync(this.outPath).size,
-        };
-      } catch {
-        output = null;
-      }
+      output = {
+        download_url: `/api/jobs/${this.id}/download`,
+        download_name: this.downloadName(),
+        size_bytes: this.outputSizeBytes,
+      };
     }
     const payload: Json = {
       id: this.id,
@@ -670,14 +679,23 @@ export class Job {
     void this.run();
   }
 
-  resume(): boolean {
+  resume(override?: { token?: string; isBot?: boolean }): boolean {
     if (this.running) return false;
+    if (override?.token) {
+      this.token = override.token;
+      this.config.is_bot = Boolean(override.isBot ?? false);
+      this.tokenSource = "request";
+    } else if (override && serverToken()) {
+      this.config.is_bot = serverTokenIsBot();
+      this.tokenSource = "server";
+    }
     this.stopSignal = new StopSignal();
     this.status = "queued";
     this.stage = "queued";
     this.error = null;
     this.errors = [];
     this.assembly = null;
+    this.outputSizeBytes = null;
     this.attachmentDownload = null;
     this.attachmentError = null;
     this.savedTo = null;
@@ -720,6 +738,7 @@ export class Job {
   }
 
   private recordAssembly(result: AssemblyResult): void {
+    this.outputSizeBytes = result.sizeBytes;
     this.assembly = {
       total: result.total,
       wrong_author: result.wrongAuthor,
@@ -1337,6 +1356,15 @@ function addJob(job: Job): void {
 
 // ------------------------------------------------------------------ routing
 
+class HttpRequestError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string
+  ) {
+    super(message);
+  }
+}
+
 async function readJson(
   req: IncomingMessage,
   limit = MAX_BODY
@@ -1345,24 +1373,23 @@ async function readJson(
     text(req.headers["content-length"]),
     10
   );
-  if (Number.isFinite(declared) && (declared <= 0 || declared > limit)) {
-    if (declared > limit) req.resume();
-    return {};
+  if (Number.isFinite(declared)) {
+    if (declared > limit) {
+      req.resume();
+      throw new HttpRequestError(413, "request body is too large");
+    }
+    if (declared <= 0) return {};
   }
   const chunks: Buffer[] = [];
   let size = 0;
-  try {
-    for await (const chunk of req) {
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      size += buffer.length;
-      if (size > limit) {
-        req.destroy();
-        return {};
-      }
-      chunks.push(buffer);
+  for await (const chunk of req) {
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    size += buffer.length;
+    if (size > limit) {
+      req.resume();
+      throw new HttpRequestError(413, "request body is too large");
     }
-  } catch {
-    return {};
+    chunks.push(buffer);
   }
   if (!size) return {};
   try {
@@ -1371,7 +1398,7 @@ async function readJson(
       ? (parsed as Json)
       : {};
   } catch {
-    return {};
+    throw new HttpRequestError(400, "invalid JSON body");
   }
 }
 
@@ -1401,8 +1428,40 @@ function sendJson(res: ServerResponse, payload: unknown, status = 200): void {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Length": String(body.length),
     "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
   });
   res.end(body);
+}
+
+function streamFile(
+  res: ServerResponse,
+  filePath: string,
+  size: number,
+  headers: Record<string, string>
+): void {
+  res.writeHead(200, {
+    ...headers,
+    "Content-Length": String(size),
+    "X-Content-Type-Options": "nosniff",
+  });
+  const stream = createReadStream(filePath);
+  res.on("close", () => {
+    if (!res.writableEnded) stream.destroy();
+  });
+  stream.on("error", () => {
+    if (!res.headersSent) {
+      apiError(res, "could not read file", 500);
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+function safeHeaderToken(value: string, fallback: string): string {
+  const cleaned = value.replace(/[\r\n\0"]/g, "").trim();
+  return cleaned || fallback;
 }
 
 function apiError(res: ServerResponse, message: string, status = 400): void {
@@ -1437,8 +1496,12 @@ function sendLogDump(res: ServerResponse): void {
   res.end(body);
 }
 
-function serveStatic(res: ServerResponse, pathname: string): void {
-  if (!existsSync(DIST_DIR) || !statSync(DIST_DIR).isDirectory()) {
+async function serveStatic(res: ServerResponse, pathname: string): Promise<void> {
+  let root: string;
+  try {
+    root = await realpath(DIST_DIR);
+    if (!(await stat(root)).isDirectory()) throw new Error("not a directory");
+  } catch {
     const body = Buffer.from(
       "The web UI is not built yet. Run `npm run build` in web/ first.",
       "utf8"
@@ -1457,67 +1520,79 @@ function serveStatic(res: ServerResponse, pathname: string): void {
     apiError(res, "forbidden", 403);
     return;
   }
-  const root = resolve(DIST_DIR);
-  let target = resolve(root, relative);
-  if (target !== root && !target.startsWith(root + sep)) {
+  if (relative.includes("\0")) {
     apiError(res, "forbidden", 403);
     return;
   }
+  let candidate = resolve(root, relative);
+  if (candidate !== root && !candidate.startsWith(root + sep)) {
+    apiError(res, "forbidden", 403);
+    return;
+  }
+  let targetInfo;
   try {
-    if (statSync(target).isDirectory()) {
-      target = join(target, "index.html");
+    targetInfo = await stat(candidate);
+    if (targetInfo.isDirectory()) {
+      candidate = join(candidate, "index.html");
+      targetInfo = await stat(candidate);
     }
   } catch {
     if (extname(relative)) {
       apiError(res, "not found", 404);
       return;
     }
-    target = join(root, "index.html");
+    candidate = join(root, "index.html");
+    try {
+      targetInfo = await stat(candidate);
+    } catch {
+      apiError(res, "not found", 404);
+      return;
+    }
   }
-  if (!existsSync(target) || !statSync(target).isFile()) {
-    target = join(root, "index.html");
-  }
-  if (!existsSync(target) || !statSync(target).isFile()) {
+  if (!targetInfo.isFile()) {
     apiError(res, "not found", 404);
     return;
   }
-  const body = statSync(target);
+  let realTarget: string;
+  try {
+    realTarget = await realpath(candidate);
+  } catch {
+    apiError(res, "not found", 404);
+    return;
+  }
+  if (realTarget !== root && !realTarget.startsWith(root + sep)) {
+    apiError(res, "forbidden", 403);
+    return;
+  }
   const contentType =
-    CONTENT_TYPES[extname(target).toLowerCase()] ??
+    CONTENT_TYPES[extname(realTarget).toLowerCase()] ??
     "application/octet-stream";
-  res.writeHead(200, {
+  streamFile(res, realTarget, targetInfo.size, {
     "Content-Type": contentType,
-    "Content-Length": String(body.size),
-    "Cache-Control":
-      target.endsWith("index.html")
-        ? "no-cache"
-        : "public, max-age=31536000, immutable",
+    "Cache-Control": realTarget.endsWith("index.html")
+      ? "no-cache"
+      : "public, max-age=31536000, immutable",
+    "Referrer-Policy": "no-referrer",
   });
-  createReadStream(target)
-    .on("error", () => res.destroy())
-    .pipe(res);
 }
 
-function downloadJob(res: ServerResponse, job: Job): void {
-  if (
-    (job.status !== "done" && job.status !== "partial") ||
-    !existsSync(job.outPath)
-  ) {
+async function downloadJob(res: ServerResponse, job: Job): Promise<void> {
+  if (job.status !== "done" && job.status !== "partial") {
     apiError(res, "job has no finished output yet", 409);
     return;
   }
-  const name = job
-    .downloadName()
-    .replace(/[^A-Za-z0-9._-]+/g, "_");
-  const info = statSync(job.outPath);
-  res.writeHead(200, {
+  let info;
+  try {
+    info = await stat(job.outPath);
+  } catch {
+    apiError(res, "job has no finished output yet", 409);
+    return;
+  }
+  const name = job.downloadName().replace(/[^A-Za-z0-9._-]+/g, "_");
+  streamFile(res, job.outPath, info.size, {
     "Content-Type": "application/json; charset=utf-8",
     "Content-Disposition": `attachment; filename="${name}"`,
-    "Content-Length": String(info.size),
   });
-  createReadStream(job.outPath)
-    .on("error", () => res.destroy())
-    .pipe(res);
 }
 
 interface BrowserBody extends Json {
@@ -1908,17 +1983,6 @@ function exportFilters(search: URLSearchParams): ExportFilters {
   const weekday = Number.parseInt(weekdayRaw ?? "", 10);
   const hour = Number.parseInt(hourRaw ?? "", 10);
   const contentRaw = (search.get("content") ?? "").trim();
-  const contentKinds: MessageContentKind[] = [
-    "text",
-    "media",
-    "images",
-    "videos",
-    "audio",
-    "files",
-    "code",
-    "links",
-    "stickers",
-  ];
   return {
     q: (search.get("q") ?? "").trim(),
     author: (search.get("author") ?? "").trim(),
@@ -1933,27 +1997,35 @@ function exportFilters(search: URLSearchParams): ExportFilters {
       hourRaw !== null && Number.isInteger(hour) && hour >= 0 && hour <= 23
         ? hour
         : undefined,
-    content: contentKinds.includes(contentRaw as MessageContentKind)
+    content: CONTENT_KINDS.includes(contentRaw as MessageContentKind)
       ? (contentRaw as MessageContentKind)
       : undefined,
   };
 }
 
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "localhost", "::1", "[::1]"]);
+
+function isLoopbackHostHeader(hostHeader: string | undefined): boolean {
+  if (!hostHeader) return true;
+  try {
+    const parsed = new URL(`http://${hostHeader}`);
+    return LOOPBACK_HOSTS.has(parsed.hostname.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
 function sameOrigin(req: IncomingMessage): boolean {
   const site = req.headers["sec-fetch-site"];
   if (typeof site === "string" && site) {
-    return site === "same-origin" || site === "none";
+    if (site !== "same-origin" && site !== "none") return false;
   }
   const origin = req.headers.origin;
   if (!origin) return true;
   try {
     const parsed = new URL(origin);
-    const hosts = [req.headers.host, req.headers["x-forwarded-host"]]
-      .filter((value): value is string => typeof value === "string")
-      .flatMap((value) => value.split(","))
-      .map((value) => value.trim())
-      .filter(Boolean);
-    return hosts.includes(parsed.host);
+    const host = typeof req.headers.host === "string" ? req.headers.host.trim() : "";
+    return Boolean(host) && parsed.host.toLowerCase() === host.toLowerCase();
   } catch {
     return false;
   }
@@ -2006,10 +2078,15 @@ async function handleImport(
   }
   const target = await prepareImport(originalName);
   const stream = createWriteStream(target.partPath, { flags: "wx" });
+  let streamError: Error | null = null;
+  stream.on("error", (err) => {
+    streamError = err;
+  });
   let size = 0;
   let tooLarge = false;
   try {
     for await (const chunk of req) {
+      if (streamError) throw streamError;
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += buffer.length;
       if (size > MAX_EXPORT_BYTES) {
@@ -2020,6 +2097,7 @@ async function handleImport(
         await once(stream, "drain");
       }
     }
+    if (streamError) throw streamError;
     stream.end();
     await once(stream, "finish");
     if (tooLarge) {
@@ -2232,21 +2310,23 @@ async function handleExports(
 
   if (parts.length === 4 && parts[3] === "download") {
     const sourcePath = getExportSourcePath(id);
-    if (!sourcePath || !existsSync(sourcePath)) {
+    if (!sourcePath) {
       apiError(res, "export file not found", 404);
       return true;
     }
-    const info = statSync(sourcePath);
-    res.writeHead(200, {
+    let info;
+    try {
+      info = await stat(sourcePath);
+    } catch {
+      apiError(res, "export file not found", 404);
+      return true;
+    }
+    streamFile(res, sourcePath, info.size, {
       "Content-Type": "application/json; charset=utf-8",
       "Content-Disposition": `attachment; filename="${exportDownloadName(
         summary.name
       )}"`,
-      "Content-Length": String(info.size),
     });
-    createReadStream(sourcePath)
-      .on("error", () => res.destroy())
-      .pipe(res);
     return true;
   }
 
@@ -2260,7 +2340,7 @@ async function handleExports(
     const attachmentsDir = join(directory, "attachments");
     const manifest = await readAttachmentManifest(attachmentsDir);
     let file = manifest?.files[attachmentId]?.file ?? null;
-    if (!file || file !== basename(file)) {
+    if (!file || file !== basename(file) || file.includes("\0")) {
       try {
         const names = await readdir(attachmentsDir);
         file =
@@ -2272,38 +2352,49 @@ async function handleExports(
         file = null;
       }
     }
-    if (!file) {
+    if (!file || file.includes("\0")) {
       apiError(res, "attachment not downloaded", 404);
       return true;
     }
-    const root = resolve(attachmentsDir);
-    const target = resolve(root, file);
-    if (target !== root && !target.startsWith(root + sep)) {
-      apiError(res, "forbidden", 403);
-      return true;
-    }
-    if (!existsSync(target) || !statSync(target).isFile()) {
+    let root: string;
+    let target: string;
+    let info;
+    try {
+      root = await realpath(attachmentsDir);
+      target = await realpath(resolve(root, file));
+      if (target !== root && !target.startsWith(root + sep)) {
+        apiError(res, "forbidden", 403);
+        return true;
+      }
+      info = await stat(target);
+      if (!info.isFile()) {
+        apiError(res, "attachment not downloaded", 404);
+        return true;
+      }
+    } catch {
       apiError(res, "attachment not downloaded", 404);
       return true;
     }
-    const info = statSync(target);
-    const contentType =
+    const rawContentType =
       manifest?.files[attachmentId]?.content_type ??
       CONTENT_TYPES[extname(target).toLowerCase()] ??
       "application/octet-stream";
-    res.writeHead(200, {
+    const contentType = safeHeaderToken(rawContentType, "application/octet-stream");
+    const safeFilename = safeHeaderToken(
+      file.replace(/[^A-Za-z0-9._-]+/g, "_"),
+      attachmentId
+    );
+    const isSafeInlineImage =
+      contentType.startsWith("image/") &&
+      !contentType.toLowerCase().includes("svg");
+    streamFile(res, target, info.size, {
       "Content-Type": contentType,
-      "Content-Length": String(info.size),
       "Content-Disposition": `${
-        contentType.startsWith("image/") ? "inline" : "attachment"
-      }; filename="${file}"`,
+        isSafeInlineImage ? "inline" : "attachment"
+      }; filename="${safeFilename}"`,
       "Content-Security-Policy": "default-src 'none'; sandbox",
       "Cache-Control": "private, max-age=31536000, immutable",
-      "X-Content-Type-Options": "nosniff",
     });
-    createReadStream(target)
-      .on("error", () => res.destroy())
-      .pipe(res);
     return true;
   }
 
@@ -2377,14 +2468,39 @@ async function handleExports(
     return true;
   }
 
+  if (parts.length === 4 && parts[3] === "checkpoint") {
+    const rawYear = (url.searchParams.get("year") ?? "").trim();
+    let year: number | undefined;
+    if (rawYear) {
+      if (!/^\d{4}$/.test(rawYear)) {
+        apiError(res, "year must be a 4-digit year", 400);
+        return true;
+      }
+      year = Number.parseInt(rawYear, 10);
+    }
+    const author = (url.searchParams.get("author") ?? "").trim() || undefined;
+    const checkpoint = queryCheckpoint(id, { year, author });
+    if (!checkpoint) {
+      apiError(res, "export index is not ready", 409);
+      return true;
+    }
+    sendJson(res, { checkpoint, export: current });
+    return true;
+  }
+
   apiError(res, "not found", 404);
   return true;
 }
 
 async function handle(
   req: IncomingMessage,
-  res: ServerResponse
+  res: ServerResponse,
+  enforceLoopbackHost = true
 ): Promise<void> {
+  if (enforceLoopbackHost && !isLoopbackHostHeader(req.headers.host)) {
+    apiError(res, "invalid host header", 403);
+    return;
+  }
   let url: URL;
   let pathname: string;
   try {
@@ -2400,7 +2516,7 @@ async function handle(
   const method = req.method ?? "GET";
   try {
     if (
-      (method === "POST" || method === "DELETE") &&
+      (method === "POST" || method === "DELETE" || pathname.startsWith("/api/")) &&
       !sameOrigin(req)
     ) {
       apiError(res, "cross-origin request refused", 403);
@@ -2524,7 +2640,7 @@ async function handle(
           return;
         }
         if (parts.length === 4 && parts[3] === "download") {
-          downloadJob(res, job);
+          await downloadJob(res, job);
           return;
         }
         sendJson(res, { job: job.asDict(true) });
@@ -2534,7 +2650,7 @@ async function handle(
         apiError(res, "not found", 404);
         return;
       }
-      serveStatic(res, pathname);
+      await serveStatic(res, pathname);
       return;
     }
 
@@ -2573,19 +2689,11 @@ async function handle(
         if (parts.length === 4 && parts[3] === "resume") {
           const body = (await readJson(req)) as BrowserBody;
           const token = text(body.token);
-          if (token) {
-            job.token = token;
-            job.config.is_bot = Boolean(body.is_bot ?? false);
-            job.tokenSource = "request";
-          } else if (serverToken()) {
-            job.config.is_bot = serverTokenIsBot();
-            job.tokenSource = "server";
-          }
-          if (!(job.token || serverToken())) {
+          if (!(token || job.token || serverToken())) {
             apiError(res, "a Discord token is required to resume this job", 400);
             return;
           }
-          if (!job.resume()) {
+          if (!job.resume({ token, isBot: Boolean(body.is_bot ?? false) })) {
             apiError(res, "job is still running", 409);
             return;
           }
@@ -2603,6 +2711,10 @@ async function handle(
     });
     res.end(JSON.stringify({ error: "method not allowed" }));
   } catch (err) {
+    if (err instanceof HttpRequestError) {
+      apiError(res, err.message, err.status);
+      return;
+    }
     console.error(err);
     try {
       apiError(res, err instanceof Error ? err.message : String(err), 500);
@@ -2627,9 +2739,12 @@ Environment:
   DISCORD_TOKEN           token used when a job does not supply one
   DISCORD_TOKEN_IS_BOT    set to 1 when DISCORD_TOKEN is a bot token`;
 
-export function createApp(): Server {
+export function createApp(options: { bindHost?: string } = {}): Server {
+  const enforceLoopbackHost = LOOPBACK_HOSTS.has(
+    (options.bindHost ?? "127.0.0.1").toLowerCase()
+  );
   const server = createServer((req, res) => {
-    void handle(req, res);
+    void handle(req, res, enforceLoopbackHost);
   });
   server.on("clientError", (_err, socket) => {
     if (socket.writable) {
@@ -2678,25 +2793,14 @@ export async function main(
     return 2;
   }
 
-  // The desktop shell starts this server as a child. If the shell dies
-  // without running its exit cleanup, the reparented process exits itself.
-  const parentPid = Number(
-    process.env.DISCORD_MESSAGES_EXPORTER_PARENT_PID ?? ""
-  );
-  if (Number.isInteger(parentPid) && parentPid > 0) {
-    const watcher = setInterval(() => {
-      if (process.ppid !== parentPid) process.exit(0);
-    }, 2000);
-    watcher.unref();
-  }
-
   await loadSettings();
   await mkdir(RUNS_DIR, { recursive: true });
+  await initTokenStorage();
   if (!environmentToken()) {
     storedToken = await readStoredToken();
   }
   await refreshExports();
-  const server = createApp();
+  const server = createApp({ bindHost: host });
 
   try {
     await new Promise<void>((resolveValue, reject) => {
@@ -2729,9 +2833,13 @@ export async function main(
   );
 
   await new Promise<void>((resolveValue) => {
+    let shuttingDown = false;
     const shutdown = () => {
+      if (shuttingDown) return;
+      shuttingDown = true;
       console.log("\nstopping");
       for (const job of JOBS.values()) job.stop();
+      closeExportCaches();
       server.close(() => resolveValue());
       server.closeAllConnections();
       // Jobs keep their done markers, so a forced exit only loses the page
@@ -2739,6 +2847,17 @@ export async function main(
       // process open after Ctrl-C.
       setTimeout(() => process.exit(0), 1500).unref();
     };
+    // The desktop shell starts this server as a child. If the shell dies
+    // without running its exit cleanup, the reparented process exits cleanly.
+    const parentPid = Number(
+      process.env.DISCORD_MESSAGES_EXPORTER_PARENT_PID ?? ""
+    );
+    if (Number.isInteger(parentPid) && parentPid > 0) {
+      const watcher = setInterval(() => {
+        if (process.ppid !== parentPid) shutdown();
+      }, 2000);
+      watcher.unref();
+    }
     process.once("SIGINT", shutdown);
     process.once("SIGTERM", shutdown);
   });

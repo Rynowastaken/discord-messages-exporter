@@ -1,5 +1,5 @@
-import { useMemo, useState } from "react";
-import type { MouseEvent as ReactMouseEvent } from "react";
+import { memo, useMemo, useRef, useState } from "react";
+import type { KeyboardEvent, MouseEvent as ReactMouseEvent } from "react";
 import { createPortal } from "react-dom";
 import { fmt } from "../lib/format";
 
@@ -21,7 +21,7 @@ function sqliteWeekday(row: number): number {
   return row === 6 ? 0 : row + 1;
 }
 
-export default function PostingClock({
+function PostingClock({
   cells,
   selected = null,
   onSelect,
@@ -31,20 +31,32 @@ export default function PostingClock({
     hour: number;
     count: number;
   } | null>(null);
-  const [pointer, setPointer] = useState<{ x: number; y: number } | null>(null);
-  const grid = useMemo(() => {
-    const values = Array.from({ length: 7 }, () => Array(24).fill(0));
-    let max = 0;
+  const [focusCell, setFocusCell] = useState<{ row: number; hour: number }>({
+    row: 0,
+    hour: 0,
+  });
+  const tooltipRef = useRef<HTMLDivElement>(null);
+  const pointerRef = useRef<{ x: number; y: number }>({ x: 0, y: 0 });
+  const cellRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
+
+  const { values, max, total, busiest } = useMemo(() => {
+    const gridValues = Array.from({ length: 7 }, () => Array<number>(24).fill(0));
+    let peak = 0;
+    let sum = 0;
+    let best = { weekday: 0, hour: 0, count: 0 };
     for (const cell of cells) {
       const row = (cell.weekday + 6) % 7; // SQLite: 0 = Sunday.
       if (row < 0 || row > 6 || cell.hour < 0 || cell.hour > 23) continue;
-      values[row][cell.hour] = cell.count;
-      if (cell.count > max) max = cell.count;
+      gridValues[row][cell.hour] = cell.count;
+      sum += cell.count;
+      if (cell.count > peak) {
+        peak = cell.count;
+        best = { weekday: row, hour: cell.hour, count: cell.count };
+      }
     }
-    return { values, max: Math.max(1, max) };
+    return { values: gridValues, max: Math.max(1, peak), total: sum, busiest: best };
   }, [cells]);
 
-  const total = grid.values.flat().reduce((sum, value) => sum + value, 0);
   if (!total) {
     return (
       <div className="chart-empty">
@@ -53,23 +65,53 @@ export default function PostingClock({
     );
   }
 
-  const busiest = grid.values.reduce(
-    (best, row, weekday) =>
-      row.reduce(
-        (rowBest, count, hour) =>
-          count > rowBest.count ? { weekday, hour, count } : rowBest,
-        best
-      ),
-    { weekday: 0, hour: 0, count: 0 }
-  );
+  function positionTooltip(x: number, y: number) {
+    pointerRef.current = { x, y };
+    const el = tooltipRef.current;
+    if (!el) return;
+    el.style.left = `${Math.min(x + 12, window.innerWidth - 190)}px`;
+    el.style.top = `${Math.min(y + 14, window.innerHeight - 76)}px`;
+  }
+
+  function moveFocus(row: number, hour: number) {
+    const clampedRow = Math.max(0, Math.min(6, row));
+    const clampedHour = Math.max(0, Math.min(23, hour));
+    setFocusCell({ row: clampedRow, hour: clampedHour });
+    cellRefs.current.get(`${clampedRow}-${clampedHour}`)?.focus();
+  }
+
+  function onCellKeyDown(
+    event: KeyboardEvent<HTMLButtonElement>,
+    row: number,
+    hour: number
+  ) {
+    if (event.key === "ArrowRight") {
+      event.preventDefault();
+      moveFocus(row, hour + 1);
+    } else if (event.key === "ArrowLeft") {
+      event.preventDefault();
+      moveFocus(row, hour - 1);
+    } else if (event.key === "ArrowDown") {
+      event.preventDefault();
+      moveFocus(row + 1, hour);
+    } else if (event.key === "ArrowUp") {
+      event.preventDefault();
+      moveFocus(row - 1, hour);
+    } else if (event.key === "Home") {
+      event.preventDefault();
+      moveFocus(row, 0);
+    } else if (event.key === "End") {
+      event.preventDefault();
+      moveFocus(row, 23);
+    }
+  }
+
   const interactive = Boolean(onSelect);
-  const selectedRow = selected
-    ? (selected.weekday + 6) % 7
-    : null;
+  const selectedRow = selected ? (selected.weekday + 6) % 7 : null;
   const selectedCount =
     selectedRow === null || !selected
       ? null
-      : grid.values[selectedRow][selected.hour] ?? 0;
+      : values[selectedRow][selected.hour] ?? 0;
   const selectedLabel = selected
     ? `${WEEKDAYS[(selected.weekday + 6) % 7]} ${String(
         selected.hour
@@ -87,8 +129,8 @@ export default function PostingClock({
           selectedCount === 1 ? "message" : "messages"
         }${interactive ? " · click again to clear" : ""}`
       : interactive
-        ? "Click a cell to show messages from that weekday and hour."
-        : "Hover a cell to read its message count.";
+        ? "Click or press Enter on a cell to show messages from that weekday and hour."
+        : "Hover or use arrow keys on a cell to read its message count.";
 
   return (
     <article className="insight-panel clock-panel">
@@ -107,13 +149,13 @@ export default function PostingClock({
 
       <p className="clock-caption">
         Each cell is one hour of the week. Brighter cells have more messages.
-        Times are UTC.
+        Times are UTC. Use arrow keys to move between hours.
       </p>
 
       <div className="clock-scroll">
         <div
           className="clock-grid"
-          role={interactive ? "group" : "img"}
+          role="group"
           aria-label="Messages by weekday and hour, UTC"
         >
           <span className="clock-axis-title">UTC</span>
@@ -124,13 +166,15 @@ export default function PostingClock({
                 : ""}
             </span>
           ))}
-          {grid.values.map((row, weekday) => (
+          {values.map((row, weekday) => (
             <div className="clock-row" key={WEEKDAYS[weekday]}>
               <span className="clock-day">{WEEKDAYS[weekday]}</span>
               {row.map((count, hour) => {
-                const ratio = count / grid.max;
+                const ratio = count / max;
                 const isSelected =
                   selectedRow === weekday && selected?.hour === hour;
+                const isFocusTarget =
+                  focusCell.row === weekday && focusCell.hour === hour;
                 const style = {
                   background:
                     count === 0
@@ -142,53 +186,50 @@ export default function PostingClock({
                 const title = `${WEEKDAYS[weekday]} ${String(
                   hour
                 ).padStart(2, "0")}:00 UTC · ${fmt(count)} messages`;
-                const shared = {
-                  className: `clock-cell${
-                    interactive ? " clock-cell--interactive" : ""
-                  }${isSelected ? " clock-cell--selected" : ""}`,
-                  style,
-                  onMouseEnter: (event: ReactMouseEvent<HTMLElement>) => {
-                    setHover({ row: weekday, hour, count });
-                    setPointer({ x: event.clientX, y: event.clientY });
-                  },
-                  onMouseMove: (event: ReactMouseEvent<HTMLElement>) => {
-                    setPointer({ x: event.clientX, y: event.clientY });
-                  },
-                  onMouseLeave: () => {
-                    setHover(null);
-                    setPointer(null);
-                  },
-                };
-                if (!interactive) {
-                  return (
-                    <span key={hour} {...shared} aria-hidden="true" />
-                  );
-                }
                 return (
                   <button
                     key={hour}
                     type="button"
-                    {...shared}
-                    aria-pressed={isSelected}
+                    ref={(node) => {
+                      const key = `${weekday}-${hour}`;
+                      if (node) cellRefs.current.set(key, node);
+                      else cellRefs.current.delete(key);
+                    }}
+                    className={`clock-cell${
+                      interactive ? " clock-cell--interactive" : ""
+                    }${isSelected ? " clock-cell--selected" : ""}`}
+                    style={style}
+                    tabIndex={isFocusTarget ? 0 : -1}
+                    aria-pressed={interactive ? isSelected : undefined}
                     aria-label={`${title}${isSelected ? ", selected" : ""}`}
-                    onFocus={(event) => {
-                      const rect = event.currentTarget.getBoundingClientRect();
+                    onKeyDown={(event) => onCellKeyDown(event, weekday, hour)}
+                    onMouseEnter={(event: ReactMouseEvent<HTMLButtonElement>) => {
+                      pointerRef.current = { x: event.clientX, y: event.clientY };
                       setHover({ row: weekday, hour, count });
-                      setPointer({
+                    }}
+                    onMouseMove={(event: ReactMouseEvent<HTMLButtonElement>) => {
+                      positionTooltip(event.clientX, event.clientY);
+                    }}
+                    onMouseLeave={() => setHover(null)}
+                    onFocus={(event) => {
+                      setFocusCell({ row: weekday, hour });
+                      const rect = event.currentTarget.getBoundingClientRect();
+                      pointerRef.current = {
                         x: rect.left + rect.width / 2,
                         y: rect.bottom,
-                      });
+                      };
+                      setHover({ row: weekday, hour, count });
                     }}
-                    onBlur={() => {
-                      setHover(null);
-                      setPointer(null);
-                    }}
-                    onClick={() =>
-                      onSelect?.(
-                        isSelected
-                          ? null
-                          : { weekday: sqliteWeekday(weekday), hour }
-                      )
+                    onBlur={() => setHover(null)}
+                    onClick={
+                      interactive
+                        ? () =>
+                            onSelect?.(
+                              isSelected
+                                ? null
+                                : { weekday: sqliteWeekday(weekday), hour }
+                            )
+                        : undefined
                     }
                   />
                 );
@@ -210,16 +251,24 @@ export default function PostingClock({
       <p className="sr-only">
         Busiest hour is {WEEKDAYS[busiest.weekday]} at{" "}
         {String(busiest.hour).padStart(2, "0")}:00 with {busiest.count}{" "}
-        messages.
+        messages. The grid is one tab stop; use arrow keys to move between
+        hours.
       </p>
-      {hover && pointer
+      {hover
         ? createPortal(
             <div
+              ref={tooltipRef}
               className="clock-tooltip"
               role="tooltip"
               style={{
-                left: Math.min(pointer.x + 12, window.innerWidth - 190),
-                top: Math.min(pointer.y + 14, window.innerHeight - 76),
+                left: Math.min(
+                  pointerRef.current.x + 12,
+                  window.innerWidth - 190
+                ),
+                top: Math.min(
+                  pointerRef.current.y + 14,
+                  window.innerHeight - 76
+                ),
               }}
             >
               <strong>
@@ -238,3 +287,5 @@ export default function PostingClock({
     </article>
   );
 }
+
+export default memo(PostingClock);

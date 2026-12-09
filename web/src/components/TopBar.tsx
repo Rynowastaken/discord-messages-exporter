@@ -1,14 +1,9 @@
 import { useEffect, useState } from "react";
-import {
-  Archive,
-  Download,
-  FolderOpen,
-  LayoutDashboard,
-  Radio,
-} from "lucide-react";
+import { ArchiveIcon, type ArchiveSymbol } from "./ArchiveIcon";
 import { api } from "../api";
 import { exportScopeLine } from "../lib/exportView";
 import { compact } from "../lib/format";
+import { applyAppearance, getArchiveTheme, setArchiveTheme } from "../lib/appearance";
 import type { ExportSummary, UpdateInfo } from "../types";
 
 interface TopBarProps {
@@ -18,16 +13,16 @@ interface TopBarProps {
   onTokenClick: () => void;
 }
 
-const LINKS = [
-  {
-    key: "dashboard",
-    href: "#/",
-    label: "Dashboard",
-    icon: LayoutDashboard,
-  },
-  { key: "export", href: "#/export", label: "Export", icon: Radio },
-  { key: "explorer", href: "#/explorer", label: "Explorer", icon: FolderOpen },
-] as const;
+const LINKS: ReadonlyArray<{
+  key: "dashboard" | "export" | "explorer";
+  href: string;
+  label: string;
+  icon: ArchiveSymbol;
+}> = [
+  { key: "dashboard", href: "#/", label: "Dashboard", icon: "dashboard" },
+  { key: "export", href: "#/export", label: "Export", icon: "export" },
+  { key: "explorer", href: "#/explorer", label: "Explorer", icon: "explorer" },
+];
 
 export default function TopBar({
   section,
@@ -37,6 +32,19 @@ export default function TopBar({
 }: TopBarProps) {
   const [exports, setExports] = useState<ExportSummary[]>([]);
   const [update, setUpdate] = useState<UpdateInfo | null>(null);
+  const [theme, setTheme] = useState<"light" | "dark">(() => getArchiveTheme());
+
+  function toggleTheme() {
+    const next = theme === "light" ? "dark" : "light";
+    setArchiveTheme(next);
+    setTheme(next);
+    api
+      .settings()
+      .then((data) => {
+        applyAppearance(data.settings.appearance, data.settings.background_url);
+      })
+      .catch(() => {});
+  }
 
   useEffect(() => {
     let cancelled = false;
@@ -72,28 +80,26 @@ export default function TopBar({
     <aside className="sidebar">
       <a className="identity" href="#/" aria-label="Dashboard">
         <span className="avatar-tile" aria-hidden="true">
-          <Archive size={20} strokeWidth={1.5} />
+          <ArchiveIcon name="archive" size={20} />
         </span>
         <span className="identity-copy">
           <span className="identity-name">Message Exporter</span>
+          <span className="identity-code">DME-ARCHIVE</span>
         </span>
       </a>
 
-      <nav className="side-nav" aria-label="Modules">
-        {LINKS.map((link) => {
-          const Icon = link.icon;
-          return (
-            <a
-              key={link.key}
-              href={link.href}
-              className="side-link"
-              aria-current={section === link.key ? "page" : undefined}
-            >
-              <Icon size={17} strokeWidth={1.5} aria-hidden="true" />
-              <span>{link.label}</span>
-            </a>
-          );
-        })}
+      <nav className="side-nav liquid-glass" aria-label="Modules">
+        {LINKS.map((link) => (
+          <a
+            key={link.key}
+            href={link.href}
+            className="side-link"
+            aria-current={section === link.key ? "page" : undefined}
+          >
+            <ArchiveIcon name={link.icon} size={18} />
+            <span>{link.label}</span>
+          </a>
+        ))}
       </nav>
 
       {exports.length ? (
@@ -135,10 +141,19 @@ export default function TopBar({
             rel="noreferrer"
             title="Open the latest GitHub release"
           >
-            <Download size={13} strokeWidth={1.5} aria-hidden="true" />
+            <ArchiveIcon name="download" size={14} />
             Update v{update.latest_version}
           </a>
         ) : null}
+        <button
+          type="button"
+          className="sidebar-theme-btn"
+          onClick={toggleTheme}
+          title={theme === "light" ? "Switch to Dark Ink" : "Switch to Warm Paper"}
+        >
+          <ArchiveIcon name={theme === "light" ? "moon" : "sun"} size={14} />
+          {theme === "light" ? "Paper" : "Ink"}
+        </button>
         <button
           type="button"
           className="sidebar-token"

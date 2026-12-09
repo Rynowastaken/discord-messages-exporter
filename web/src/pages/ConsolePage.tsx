@@ -12,7 +12,7 @@ import JobMonitor from "../components/JobMonitor";
 import JobList from "../components/JobList";
 import SectionHeading from "../components/SectionHeading";
 import type { UseJobs } from "../hooks/useJobs";
-import { compact, plural, shortDate } from "../lib/format";
+import { bytes, plural, shortDate } from "../lib/format";
 import type { ExportSummary, Identity, Job, StartPayload } from "../types";
 
 interface ConsolePageProps {
@@ -78,6 +78,7 @@ export default function ConsolePage({
         <div className="section-heading">
           <SectionHeading
             id="exportHeading"
+            code="01 / CONSOLE"
             title="Export console"
             meta="Runs the exporter on this machine. The token is used once and never written to disk."
           />
@@ -156,7 +157,7 @@ export default function ConsolePage({
                           </span>
                         </span>
                         <span className="console-recent-count">
-                          {compact(item.size_bytes)}
+                          {bytes(item.size_bytes)}
                           <ArrowUpRight
                             size={13}
                             strokeWidth={1.5}

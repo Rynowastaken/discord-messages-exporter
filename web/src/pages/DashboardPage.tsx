@@ -1,16 +1,15 @@
 import { useEffect, useState } from "react";
 import {
   ArrowUpRight,
-  BarChart3,
   Clock,
   Download,
   FolderOpen,
   HardDrive,
   MessageSquare,
-  Radio,
 } from "lucide-react";
 import Greeting from "../components/Greeting";
 import SectionHeading from "../components/SectionHeading";
+import { ArchiveIcon } from "../components/ArchiveIcon";
 import { api } from "../api";
 import { navigate } from "../hooks/useHashRoute";
 import { exportScopeLine } from "../lib/exportView";
@@ -100,13 +99,13 @@ export default function DashboardPage({
 
       <section className="section" aria-labelledby="modulesHeading">
         <div className="section-heading">
-          <SectionHeading id="modulesHeading" title="Modules" />
+          <SectionHeading id="modulesHeading" code="01 / MODULES" title="Modules" />
         </div>
 
         <div className="module-grid">
           <a className="module-card" href="#/export">
             <span className="module-icon" aria-hidden="true">
-              <Radio size={18} strokeWidth={1.5} />
+              <ArchiveIcon name="export" size={22} />
             </span>
             <span className="module-kicker">Export</span>
             <h2 className="module-title">
@@ -132,7 +131,7 @@ export default function DashboardPage({
 
           <a className="module-card" href="#/explorer">
             <span className="module-icon" aria-hidden="true">
-              <FolderOpen size={18} strokeWidth={1.5} />
+              <ArchiveIcon name="explorer" size={22} />
             </span>
             <span className="module-kicker">Explorer</span>
             <h2 className="module-title">
@@ -167,7 +166,7 @@ export default function DashboardPage({
             }
           >
             <span className="module-icon" aria-hidden="true">
-              <BarChart3 size={18} strokeWidth={1.5} />
+              <ArchiveIcon name="insights" size={22} />
             </span>
             <span className="module-kicker">Insights</span>
             <h2 className="module-title">Open insights</h2>
@@ -203,6 +202,7 @@ export default function DashboardPage({
         <div className="section-heading">
           <SectionHeading
             id="recentHeading"
+            code="02 / RECENT EXPORTS"
             title="Recent exports"
             meta={
               exports.length
@@ -228,9 +228,6 @@ export default function DashboardPage({
               <div
                 className="recent-export"
                 key={item.id}
-                role="link"
-                tabIndex={0}
-                title={`Open ${item.name}`}
                 onClick={(event) => {
                   if ((event.target as HTMLElement).closest("a, button")) {
                     return;
@@ -238,14 +235,6 @@ export default function DashboardPage({
                   navigate(
                     `/explorer/${encodeURIComponent(item.id)}/messages`
                   );
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    navigate(
-                      `/explorer/${encodeURIComponent(item.id)}/messages`
-                    );
-                  }
                 }}
               >
                 <div className="recent-export-main">

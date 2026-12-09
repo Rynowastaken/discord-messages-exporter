@@ -33,12 +33,14 @@ export default function TokenPrompt({
 
   useEffect(() => {
     if (!open) return undefined;
+    let cancelled = false;
     setError(null);
     setToken("");
     setVisible(false);
     void api
       .tokenStatus()
       .then((value) => {
+        if (cancelled) return;
         setStatus(value);
         setIsBot(value.is_bot);
         setRemember(
@@ -46,14 +48,22 @@ export default function TokenPrompt({
         );
       })
       .catch((err) => {
-        setError(err instanceof Error ? err.message : String(err));
+        if (!cancelled) {
+          setError(err instanceof Error ? err.message : String(err));
+        }
       });
     const timer = window.setTimeout(() => inputRef.current?.focus(), 60);
-    return () => window.clearTimeout(timer);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
   }, [open]);
 
   useEffect(() => {
     if (!open) return undefined;
+    const previouslyFocused = document.activeElement as HTMLElement | null;
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = "hidden";
     function onKey(event: KeyboardEvent) {
       if (event.key === "Escape") onClose();
     }
@@ -62,7 +72,9 @@ export default function TokenPrompt({
     window.addEventListener("keydown", onKey);
     return () => {
       shell?.removeAttribute("inert");
+      document.body.style.overflow = previousOverflow;
       window.removeEventListener("keydown", onKey);
+      previouslyFocused?.focus?.();
     };
   }, [open, onClose]);
 
@@ -173,12 +185,12 @@ export default function TokenPrompt({
           </div>
         ) : (
           <>
-            <label className="token-field" htmlFor="discordToken">
-              <span className="token-field-label">
+            <div className="token-field">
+              <label className="token-field-label" htmlFor="discordToken">
                 Discord token
                 <span className="token-required">required</span>
-              </span>
-              <span className="token-input">
+              </label>
+              <div className="token-input">
                 <KeyRound
                   size={16}
                   strokeWidth={1.5}
@@ -223,11 +235,11 @@ export default function TokenPrompt({
                   <ClipboardPaste size={14} strokeWidth={1.5} aria-hidden="true" />
                   Paste
                 </button>
-              </span>
+              </div>
               <span className="token-help" id="tokenHelp">
                 Bot tokens need the Bot option. User tokens are sent as-is.
               </span>
-            </label>
+            </div>
 
             <fieldset className="token-segment">
               <legend>Token type</legend>

@@ -463,6 +463,12 @@ class CdpPage {
         this.events.push(message);
       }
     });
+    this.ws.addEventListener("close", () => {
+      for (const waiter of this.pending.values()) {
+        waiter.reject(new Error("CDP WebSocket closed"));
+      }
+      this.pending.clear();
+    });
     await new Promise((resolveValue, reject) => {
       this.ws.addEventListener("open", resolveValue, { once: true });
       this.ws.addEventListener("error", reject, { once: true });
@@ -474,11 +480,24 @@ class CdpPage {
     return this;
   }
 
-  send(method, params = {}) {
+  send(method, params = {}, timeoutMs = 15000) {
     const id = this.nextId++;
-    this.ws.send(JSON.stringify({ id, method, params }));
     return new Promise((resolveValue, reject) => {
-      this.pending.set(id, { resolve: resolveValue, reject });
+      const timer = setTimeout(() => {
+        this.pending.delete(id);
+        reject(new Error(`CDP call timed out: ${method}`));
+      }, timeoutMs);
+      this.pending.set(id, {
+        resolve: (value) => {
+          clearTimeout(timer);
+          resolveValue(value);
+        },
+        reject: (err) => {
+          clearTimeout(timer);
+          reject(err);
+        },
+      });
+      this.ws.send(JSON.stringify({ id, method, params }));
     });
   }
 
@@ -662,9 +681,13 @@ function auditPage() {
   }
 
   function overlayOf(element) {
-    return element.closest(
+    const modal = element.closest(
       ".picker-menu[data-state='open'], .settings-dialog[open], .token-dialog, .token-gate, .message-detail"
     );
+    if (modal) return modal;
+    const dock = element.closest(".side-nav");
+    if (dock && getComputedStyle(dock).position === "fixed") return dock;
+    return null;
   }
 
   function receivesPointer(element) {
@@ -951,6 +974,7 @@ async function main() {
   }
 
   let tempRoot = null;
+  let chromeProfile = null;
   let server = null;
   let browser = null;
   let baseUrl = baseUrlArg;
@@ -1016,7 +1040,7 @@ async function main() {
 
     if (!endpoint) {
       if (!CHROME) throw new Error("No Chromium binary found. Set CHROME_PATH.");
-      const profile = await mkdtemp(join(tmpdir(), "discord-visual-chrome-"));
+      chromeProfile = await mkdtemp(join(tmpdir(), "discord-visual-chrome-"));
       const port = await freePort();
       browser = spawn(
         CHROME,
@@ -1025,7 +1049,7 @@ async function main() {
           "--disable-gpu",
           "--no-first-run",
           "--no-default-browser-check",
-          `--user-data-dir=${profile}`,
+          `--user-data-dir=${chromeProfile}`,
           `--remote-debugging-port=${port}`,
           "about:blank",
         ],
@@ -1429,8 +1453,8 @@ async function main() {
     if (server) server.kill("SIGTERM");
     if (browser) browser.kill("SIGTERM");
     if (tempRoot && !keep) await rm(tempRoot, { recursive: true, force: true });
-    if (browser && !keep) {
-      // Chrome removes its own profile when it exits.
+    if (chromeProfile && !keep) {
+      await rm(chromeProfile, { recursive: true, force: true }).catch(() => {});
     }
   }
 }
@@ -1440,7 +1464,8 @@ function escapeHtml(value) {
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 }
 
 function renderReport(report) {

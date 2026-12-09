@@ -77,9 +77,41 @@ export const DEFAULT_APPEARANCE: AppearanceSettings = {
   background_blur: 0,
 };
 
-const SOURCE_PALETTE = ["#f0a8c8", "#e8b86d", "#51314a", "#f07178", "#151018"];
-const BACKDROP_CANVAS = "#17121b";
+const SOURCE_PALETTE = ["#607d71", "#4c6b5f", "#2d2d2d", "#b93840", "#f4f3ef"];
+const BACKDROP_CANVAS = "#191919";
+const PAPER_CANVAS = "#f4f3ef";
+const THEME_STORAGE_KEY = "dme-archive-theme";
 const MAX_BACKGROUND_BLUR_PX = 24;
+
+export type ArchiveTheme = "light" | "dark";
+
+export function getArchiveTheme(): ArchiveTheme {
+  if (typeof window === "undefined") return "light";
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === "dark" || stored === "light") return stored;
+  } catch {
+    // Ignore storage access errors.
+  }
+  return "light";
+}
+
+export function setArchiveTheme(theme: ArchiveTheme): void {
+  if (typeof document !== "undefined") {
+    document.documentElement.dataset.theme = theme;
+  }
+  if (typeof window !== "undefined") {
+    try {
+      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // Ignore storage access errors.
+    }
+  }
+}
+
+if (typeof document !== "undefined" && !document.documentElement.dataset.theme) {
+  document.documentElement.dataset.theme = getArchiveTheme();
+}
 
 function clamp(value: number, min: number, max: number): number {
   return Math.min(max, Math.max(min, value));
@@ -187,19 +219,33 @@ function contrastRatio(first: string, second: string): number {
 }
 
 function readableText(background: string): string {
-  return contrastRatio("#17121b", background) >= 4.5
-    ? "#17121b"
-    : "#fff8fc";
+  return contrastRatio("#141917", background) >= 4.5
+    ? "#141917"
+    : "#f2f2f2";
 }
 
 function ensureColorContrast(
   color: string,
-  background = "#17121b",
-  minimumRatio = 4.5
+  background = BACKDROP_CANVAS,
+  minimumRatio = 4.5,
+  preferDarker = false
 ): string {
   if (contrastRatio(color, background) >= minimumRatio) return color;
   const { r, g, b } = hexToRgb(color);
   const lab = rgbToOklab(r, g, b);
+  if (preferDarker) {
+    for (
+      let lightness = lab.lightness - 0.015;
+      lightness >= 0.18;
+      lightness -= 0.015
+    ) {
+      const candidate = oklchToHex(lightness, lab.chroma, lab.hue);
+      if (contrastRatio(candidate, background) >= minimumRatio) {
+        return candidate;
+      }
+    }
+    return "#354d43";
+  }
   for (
     let lightness = lab.lightness + 0.015;
     lightness <= 0.94;
@@ -261,8 +307,12 @@ export function paletteFor(
       hue
     );
   });
-  generated[0] = ensureColorContrast(generated[0], BACKDROP_CANVAS, 4.5);
-  generated[1] = ensureColorContrast(generated[1]);
+  const isLight =
+    typeof document !== "undefined" &&
+    document.documentElement.dataset.theme !== "dark";
+  const canvasTarget = isLight ? PAPER_CANVAS : BACKDROP_CANVAS;
+  generated[0] = ensureColorContrast(generated[0], canvasTarget, 4.5, isLight);
+  generated[1] = ensureColorContrast(generated[1], canvasTarget, 4.5, isLight);
   return generated as [string, string, string, string, string];
 }
 
@@ -272,19 +322,10 @@ function backdropImage(
   appearance: AppearanceSettings
 ): { image: string; filter: string; margin: string } {
   const primary = palette[0];
-  const accent = palette[1];
   if (!backgroundUrl) {
     return {
       image:
-        `radial-gradient(ellipse 72% 48% at 12% -6%, ${hexToRgba(
-          primary,
-          0.16
-        )}, transparent 66%), ` +
-        `radial-gradient(ellipse 54% 44% at 88% 4%, ${hexToRgba(
-          accent,
-          0.09
-        )}, transparent 68%), ` +
-        "linear-gradient(180deg, #17121b 0%, #100d13 58%, #09080a 100%)",
+        "linear-gradient(180deg, var(--page-start) 0%, var(--page-end) 100%)",
       filter: "",
       margin: "",
     };
@@ -339,6 +380,48 @@ export function applyAppearance(
   root.style.setProperty("--control-hover-text", readableText(accent));
   root.style.setProperty("--backdrop-primary", primary);
   root.style.setProperty("--backdrop-accent", accent);
+
+  const settings = normalizeAppearance(appearance);
+  const { r, g, b } = hexToRgb(primary);
+  const primaryLab = rgbToOklab(r, g, b);
+  const isLight = root.dataset.theme !== "dark";
+  const neutralChroma =
+    settings.scheme === "monochrome"
+      ? 0
+      : Math.min(0.012, primaryLab.chroma * 0.14);
+
+  if (isLight) {
+    root.style.setProperty(
+      "--page-start",
+      oklchToHex(0.988, neutralChroma * 0.7, primaryLab.hue)
+    );
+    root.style.setProperty(
+      "--page-end",
+      oklchToHex(0.962, neutralChroma, primaryLab.hue)
+    );
+    root.style.setProperty(
+      "--surface",
+      oklchToHex(0.992, neutralChroma * 0.5, primaryLab.hue)
+    );
+    root.style.setProperty(
+      "--milk",
+      oklchToHex(0.994, neutralChroma * 1.1, primaryLab.hue)
+    );
+  } else {
+    root.style.setProperty(
+      "--page-start",
+      oklchToHex(0.21, neutralChroma * 0.6, primaryLab.hue)
+    );
+    root.style.setProperty(
+      "--page-end",
+      oklchToHex(0.24, neutralChroma * 0.8, primaryLab.hue)
+    );
+    root.style.setProperty(
+      "--surface",
+      oklchToHex(0.26, neutralChroma * 0.7, primaryLab.hue)
+    );
+    root.style.setProperty("--milk", "#f6f6f6");
+  }
 
   const backdrop = document.querySelector<HTMLElement>(".app-backdrop");
   if (backdrop) {

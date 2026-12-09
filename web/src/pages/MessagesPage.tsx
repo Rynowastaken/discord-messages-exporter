@@ -239,7 +239,9 @@ export default function MessagesPage({
   const [clockCells, setClockCells] = useState<
     Array<{ weekday: number; hour: number; count: number }>
   >([]);
+  const [clockOpen, setClockOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
+  const listTopRef = useRef<HTMLDivElement>(null);
 
   const loadDetail = useCallback(async () => {
     try {
@@ -563,30 +565,41 @@ export default function MessagesPage({
 
       <section className="explorer-toolbar" aria-label="Message filters">
         <div className="field filter-search">
-          <span className="field-label">Search</span>
-          <label className="search-field">
+          <label className="field-label" htmlFor="messageSearch">
+            Search
+          </label>
+          <div className="search-field">
             <Search size={17} strokeWidth={1.5} aria-hidden="true" />
-            <span className="sr-only">Search message text</span>
             <input
+              id="messageSearch"
               ref={searchRef}
               type="search"
               value={search}
               placeholder="Message text…"
               onChange={(event) => setSearch(event.target.value)}
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  if (search) setSearch("");
+                  else event.currentTarget.blur();
+                }
+              }}
             />
             {search ? (
               <button
                 type="button"
                 className="search-clear"
                 aria-label="Clear search"
-                onClick={() => setSearch("")}
+                onClick={() => {
+                  setSearch("");
+                  searchRef.current?.focus();
+                }}
               >
                 <X size={14} strokeWidth={1.5} />
               </button>
             ) : (
-              <kbd className="search-key">/</kbd>
+              <kbd className="search-key" aria-hidden="true">/</kbd>
             )}
-          </label>
+          </div>
         </div>
 
         <SelectMenu
@@ -662,15 +675,38 @@ export default function MessagesPage({
 
       {detail.export.status === "ready" && clockCells.length ? (
         <section className="message-clock" aria-label="Filter by posting time">
-          <PostingClock
-            cells={clockCells}
-            selected={clockSelection}
-            onSelect={selectClock}
-          />
+          <div className="message-clock-bar">
+            <button
+              type="button"
+              className="soft-button"
+              aria-expanded={clockOpen || Boolean(clockSelection)}
+              onClick={() => setClockOpen((value) => !value)}
+            >
+              {clockOpen || clockSelection
+                ? "Hide posting clock"
+                : "Filter by posting time"}
+            </button>
+            {clockSelection ? (
+              <button
+                type="button"
+                className="link-button"
+                onClick={() => selectClock(null)}
+              >
+                Clear time filter
+              </button>
+            ) : null}
+          </div>
+          {clockOpen || clockSelection ? (
+            <PostingClock
+              cells={clockCells}
+              selected={clockSelection}
+              onSelect={selectClock}
+            />
+          ) : null}
         </section>
       ) : null}
 
-      <div className="message-summary">
+      <div className="message-summary" ref={listTopRef}>
         <span>
           <strong>{fmt(total)}</strong>{" "}
           {total === 1 ? "message" : "messages"}
@@ -699,8 +735,14 @@ export default function MessagesPage({
                   className={`message-row${
                     selectedId === message.id ? " message-row--active" : ""
                   }`}
-                  onClick={() => setSelectedId(message.id)}
+                  onClick={(event) => {
+                    if ((event.target as HTMLElement).closest("a, button")) {
+                      return;
+                    }
+                    setSelectedId(message.id);
+                  }}
                   onKeyDown={(event) => {
+                    if (event.target !== event.currentTarget) return;
                     if (event.key === "Enter" || event.key === " ") {
                       event.preventDefault();
                       setSelectedId(message.id);
@@ -814,36 +856,46 @@ export default function MessagesPage({
             </div>
           )}
 
-          <div className="message-pager">
-            <button
-              type="button"
-              className="glass-button"
-              disabled={offset === 0}
-              onClick={() => {
-                setOffset(Math.max(0, offset - PAGE_SIZE));
-                setSelectedId(null);
-              }}
-            >
-              <ChevronLeft size={16} strokeWidth={1.5} aria-hidden="true" />
-              Previous
-            </button>
-            <span>
-              {fmt(offset + 1)}–
-              {fmt(Math.min(offset + PAGE_SIZE, total))} of {fmt(total)}
-            </span>
-            <button
-              type="button"
-              className="glass-button"
-              disabled={!page?.has_more}
-              onClick={() => {
-                setOffset(offset + PAGE_SIZE);
-                setSelectedId(null);
-              }}
-            >
-              Next
-              <ChevronRight size={16} strokeWidth={1.5} aria-hidden="true" />
-            </button>
-          </div>
+          {total > 0 ? (
+            <div className="message-pager">
+              <button
+                type="button"
+                className="glass-button"
+                disabled={offset === 0}
+                onClick={() => {
+                  setOffset(Math.max(0, offset - PAGE_SIZE));
+                  setSelectedId(null);
+                  listTopRef.current?.scrollIntoView({
+                    block: "start",
+                    behavior: "smooth",
+                  });
+                }}
+              >
+                <ChevronLeft size={16} strokeWidth={1.5} aria-hidden="true" />
+                Previous
+              </button>
+              <span>
+                {fmt(offset + 1)}–
+                {fmt(Math.min(offset + PAGE_SIZE, total))} of {fmt(total)}
+              </span>
+              <button
+                type="button"
+                className="glass-button"
+                disabled={!page?.has_more}
+                onClick={() => {
+                  setOffset(offset + PAGE_SIZE);
+                  setSelectedId(null);
+                  listTopRef.current?.scrollIntoView({
+                    block: "start",
+                    behavior: "smooth",
+                  });
+                }}
+              >
+                Next
+                <ChevronRight size={16} strokeWidth={1.5} aria-hidden="true" />
+              </button>
+            </div>
+          ) : null}
         </div>
 
         <aside className="message-detail" aria-live="polite">

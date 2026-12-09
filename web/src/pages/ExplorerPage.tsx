@@ -115,6 +115,7 @@ export default function ExplorerPage() {
         <div className="section-heading">
           <SectionHeading
             id="explorerHeading"
+            code="01 / EXPLORER"
             title="Explorer"
             meta="Finished job exports and loaded JSON files, indexed locally for search and charts."
           />
@@ -145,6 +146,8 @@ export default function ExplorerPage() {
           type="file"
           accept="application/json,.json"
           className="sr-only"
+          tabIndex={-1}
+          aria-hidden="true"
           onChange={(event) => {
             const file = event.target.files?.[0];
             event.currentTarget.value = "";
@@ -164,6 +167,7 @@ export default function ExplorerPage() {
         <div className="section-heading">
           <SectionHeading
             id="libraryHeading"
+            code="02 / LIBRARY"
             title="Export library"
             meta={
               exports.length
@@ -185,27 +189,13 @@ export default function ExplorerPage() {
               <article
                 className="export-row"
                 key={item.id}
-                role="link"
-                tabIndex={0}
-                title={`Open ${item.name}`}
-                aria-label={`Open ${item.name}`}
                 onClick={(event) => {
-                  if (
-                    (event.target as HTMLElement).closest("a, button")
-                  ) {
+                  if ((event.target as HTMLElement).closest("a, button")) {
                     return;
                   }
                   navigate(
                     `/explorer/${encodeURIComponent(item.id)}/messages`
                   );
-                }}
-                onKeyDown={(event) => {
-                  if (event.key === "Enter" || event.key === " ") {
-                    event.preventDefault();
-                    navigate(
-                      `/explorer/${encodeURIComponent(item.id)}/messages`
-                    );
-                  }
                 }}
               >
                 <div className="export-row-head">
@@ -386,20 +376,28 @@ export default function ExplorerPage() {
           className={`drop-zone drop-zone--rail${dragging ? " drop-zone--active" : ""}${
             uploading ? " drop-zone--busy" : ""
           }`}
+          aria-disabled={uploading || undefined}
           onDragOver={(event) => {
             event.preventDefault();
-            setDragging(true);
+            if (!uploading) setDragging(true);
           }}
-          onDragLeave={() => setDragging(false)}
+          onDragLeave={(event) => {
+            if (!event.currentTarget.contains(event.relatedTarget as Node)) {
+              setDragging(false);
+            }
+          }}
           onDrop={(event) => {
             event.preventDefault();
             setDragging(false);
-            void upload(event.dataTransfer.files?.[0]);
+            if (!uploading) void upload(event.dataTransfer.files?.[0]);
           }}
-          onClick={() => inputRef.current?.click()}
+          onClick={() => {
+            if (!uploading) inputRef.current?.click();
+          }}
           role="button"
-          tabIndex={0}
+          tabIndex={uploading ? -1 : 0}
           onKeyDown={(event) => {
+            if (uploading) return;
             if (event.key === "Enter" || event.key === " ") {
               event.preventDefault();
               inputRef.current?.click();

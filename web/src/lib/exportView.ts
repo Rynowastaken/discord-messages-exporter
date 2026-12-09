@@ -60,20 +60,22 @@ export function authorLabel(message: ExplorerMessage): string {
   );
 }
 
+const MESSAGE_TIMESTAMP_FORMATTER = new Intl.DateTimeFormat("en-GB", {
+  year: "numeric",
+  month: "short",
+  day: "2-digit",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+  timeZone: "UTC",
+  timeZoneName: "short",
+});
+
 export function messageTimestamp(iso: string): string {
   if (!iso) return "no timestamp";
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return iso;
-  return new Intl.DateTimeFormat("en-GB", {
-    year: "numeric",
-    month: "short",
-    day: "2-digit",
-    hour: "2-digit",
-    minute: "2-digit",
-    hour12: false,
-    timeZone: "UTC",
-    timeZoneName: "short",
-  }).format(date);
+  return MESSAGE_TIMESTAMP_FORMATTER.format(date);
 }
 
 export function discordMessageUrl(

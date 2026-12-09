@@ -592,3 +592,105 @@ export interface ExportStatsResponse {
   stats: ExportStats;
   export: ExportSummary;
 }
+
+export interface CheckpointAuthor {
+  id: string;
+  username: string;
+  display_name: string;
+  avatar_url: string | null;
+  count: number;
+  share: number;
+}
+
+export interface CheckpointFocusAuthor extends CheckpointAuthor {
+  rank: number | null;
+}
+
+export interface CheckpointSidekick {
+  mode: "duo" | "sidekick";
+  primary: CheckpointAuthor;
+  partner: CheckpointAuthor;
+  sent: number;
+  received: number;
+  total: number;
+}
+
+export type CheckpointArchetypeId =
+  | "night-owl"
+  | "code-crafter"
+  | "link-curator"
+  | "media-vault"
+  | "thread-starter"
+  | "essayist"
+  | "town-square"
+  | "steady-signal";
+
+export type CheckpointArchetypeIcon =
+  | "Moon"
+  | "Code2"
+  | "Link2"
+  | "Image"
+  | "Reply"
+  | "FileText"
+  | "MessagesSquare"
+  | "Activity";
+
+export interface CheckpointArchetype {
+  id: CheckpointArchetypeId;
+  title: string;
+  icon: CheckpointArchetypeIcon;
+  evidence: string;
+  metric_key:
+    | "night_share"
+    | "code_rate"
+    | "link_rate"
+    | "attachment_rate"
+    | "reply_rate"
+    | "average_length"
+    | "authors"
+    | "messages_per_active_day";
+  metric_value: number;
+}
+
+export interface CheckpointHighlightMessage {
+  id: string;
+  timestamp: string;
+  author_id: string | null;
+  author_name: string;
+  length: number;
+  content: string;
+}
+
+export interface CheckpointHighlights {
+  longest: CheckpointHighlightMessage | null;
+  first: CheckpointHighlightMessage | null;
+  last: CheckpointHighlightMessage | null;
+}
+
+export interface CheckpointMonthlyPoint {
+  month: string;
+  count: number;
+}
+
+export interface CheckpointData {
+  year: number | null;
+  available_years: number[];
+  scope_total: number;
+  author_share: number | null;
+  focus_author: CheckpointFocusAuthor | null;
+  stats: ExportStats;
+  code_messages: number;
+  code_rate: number;
+  media_messages: number;
+  media_rate: number;
+  top_authors_rich: CheckpointAuthor[];
+  top_sidekick: CheckpointSidekick | null;
+  monthly_series: CheckpointMonthlyPoint[];
+  highlights: CheckpointHighlights;
+  archetype: CheckpointArchetype | null;
+}
+
+export interface ExportCheckpointResponse {
+  checkpoint: CheckpointData;
+  export: ExportSummary;
+}

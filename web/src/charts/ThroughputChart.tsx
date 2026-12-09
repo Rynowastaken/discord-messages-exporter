@@ -17,7 +17,7 @@ export default function ThroughputChart({ run }: ThroughputChartProps) {
   const configured = run.configured ?? {};
   const rate = Number(configured.rate);
   const reference = Number.isFinite(rate) && rate > 0 ? rate * 60 : null;
-  const maxY = Math.max(peak, reference || 0) * 1.08;
+  const maxY = Math.max(1, peak, reference || 0) * 1.08;
   const tint = runTint(run) === "primary" ? "var(--primary)" : "var(--accent)";
   const barColor = `color-mix(in srgb, ${tint} ${Math.round(
     BAR_ALPHA * 100

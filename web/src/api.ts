@@ -5,6 +5,7 @@ import type {
   UpdateResponse,
   BrowsePayload,
   BrowseResponse,
+  ExportCheckpointResponse,
   ExportDetailResponse,
   ExportFilters,
   ExportStatsResponse,
@@ -35,6 +36,16 @@ const TERMINAL = new Set<JobStatus>([
   "empty",
 ]);
 
+export class ApiError extends Error {
+  readonly status: number;
+
+  constructor(message: string, status: number) {
+    super(message);
+    this.name = "ApiError";
+    this.status = status;
+  }
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
@@ -55,7 +66,10 @@ async function request<T>(
       error?: string;
     };
     if (!response.ok) {
-      throw new Error(data.error || `HTTP ${response.status}`);
+      throw new ApiError(
+        data.error || `HTTP ${response.status}`,
+        response.status
+      );
     }
     return data as T;
   } catch (err) {
@@ -156,6 +170,22 @@ export const api = {
     request<ExportStatsResponse>(
       `/api/exports/${encodeURIComponent(id)}/stats?${filtersQuery(filters)}`
     ),
+  exportCheckpoint: (
+    id: string,
+    options: { year?: number | null; author?: string } = {}
+  ) => {
+    const params = new URLSearchParams();
+    if (options.year !== undefined && options.year !== null) {
+      params.set("year", String(options.year));
+    }
+    if (options.author) {
+      params.set("author", options.author);
+    }
+    const qs = params.toString();
+    return request<ExportCheckpointResponse>(
+      `/api/exports/${encodeURIComponent(id)}/checkpoint${qs ? `?${qs}` : ""}`
+    );
+  },
   importExport: (file: File) =>
     request<{ export: ExportSummary }>(
       "/api/exports/import",

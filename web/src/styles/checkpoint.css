@@ -1,0 +1,1141 @@
+/*
+ * Discord Checkpoint 2026 — Wenku8 ArchiveDesign dark glass over #191919 ink.
+ */
+
+.checkpoint-page {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+}
+
+/* ----------------------------------------------------------- Scope bar -- */
+
+.checkpoint-toolbar {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 12px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-tile);
+  background: var(--glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: none;
+}
+
+.cp-toolbar-left,
+.cp-toolbar-right {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.cp-year-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 3px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: var(--field-bg);
+}
+
+.cp-year-pill {
+  min-height: 34px;
+  padding: 0 11px;
+  border-radius: var(--radius-inner);
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-weight: 500;
+  transition: background-color 150ms ease, color 150ms ease;
+}
+
+.cp-year-pill:hover {
+  color: var(--foreground);
+  background: var(--surface-hover);
+}
+
+.cp-year-pill[aria-pressed="true"] {
+  background: var(--primary);
+  color: var(--control-text);
+  font-weight: 600;
+}
+
+.cp-author-select {
+  min-width: 210px;
+}
+
+.cp-scope-chip {
+  display: inline-flex;
+  align-items: center;
+  min-height: 40px;
+  padding: 0 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 0.75rem;
+  font-weight: 500;
+}
+
+.checkpoint-toolbar .scope-toggle button {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.cp-jump-active {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.cp-empty-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+/* --------------------------------------------------------- Story stage -- */
+
+.checkpoint-stage {
+  display: flex;
+  flex-direction: column;
+  width: 100%;
+  max-width: 54rem;
+  min-height: clamp(28rem, 62vh, 36rem);
+  margin: 4px auto 0;
+  padding: 20px 24px 16px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-tile);
+  background: var(--glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: none;
+}
+
+/* 7-segment story progress bar */
+
+.cp-progress {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 6px;
+  margin-bottom: 22px;
+}
+
+.cp-progress-segment {
+  position: relative;
+  height: 16px;
+  padding: 6px 0;
+  border-radius: 999px;
+}
+
+.cp-progress-segment::before {
+  display: block;
+  width: 100%;
+  height: 3px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  content: "";
+}
+
+.cp-progress-fill {
+  position: absolute;
+  top: 6px;
+  left: 0;
+  height: 3px;
+  width: 0%;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.cp-progress-segment--done .cp-progress-fill,
+.cp-progress-segment--active .cp-progress-fill {
+  width: 100%;
+}
+
+.cp-progress-segment--active .cp-progress-fill--animating {
+  width: 0%;
+  animation: checkpoint-segment-fill 7000ms linear forwards;
+}
+
+@keyframes checkpoint-segment-fill {
+  from {
+    width: 0%;
+  }
+  to {
+    width: 100%;
+  }
+}
+
+.cp-stage-body {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  animation: checkpoint-slide-in 220ms cubic-bezier(0.22, 1, 0.36, 1) both;
+}
+
+@keyframes checkpoint-slide-in {
+  from {
+    opacity: 0;
+    transform: translateY(8px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Footer controls */
+
+.cp-controls {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 12px;
+  margin-top: 22px;
+  padding-top: 14px;
+  border-top: 1px solid var(--hairline);
+}
+
+.cp-counter {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.cp-counter-num {
+  color: var(--primary);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-counter-title {
+  color: var(--muted);
+  font-size: 0.78rem;
+  font-weight: 500;
+}
+
+.cp-control-buttons {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cp-control-buttons .primary-button {
+  min-height: 34px;
+  height: 34px;
+  padding: 0 12px;
+  font-size: 0.75rem;
+}
+
+/* ----------------------------------------------------- Shared slide UI -- */
+
+.cp-slide {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+}
+
+.cp-slide-head {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 4px;
+}
+
+.cp-kicker {
+  color: var(--primary);
+  font-size: 0.68rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.cp-slide-title {
+  color: var(--foreground);
+  font-size: clamp(1.35rem, 2.4vw, 1.75rem);
+  font-weight: 300;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+
+.cp-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 6px;
+  padding: 0.22rem 0.6rem;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+/* Inner flat tiles (strictly no nested glass/blur) */
+
+.cp-stat-tile,
+.cp-subpanel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.03);
+  box-shadow: none;
+}
+
+.cp-stat-label {
+  color: var(--faint);
+  font-size: 0.68rem;
+  font-weight: 500;
+  letter-spacing: 0.02em;
+}
+
+.cp-stat-value {
+  color: var(--foreground);
+  font-size: 1.25rem;
+  font-weight: 300;
+  line-height: 1.15;
+  letter-spacing: -0.015em;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-stat-sub,
+.cp-quiet-note {
+  color: var(--muted);
+  font-size: 0.74rem;
+  line-height: 1.5;
+}
+
+/* ----------------------------------------------------- Slide 1: Cover -- */
+
+.cp-slide--cover {
+  gap: 22px;
+}
+
+.cp-cover-identity {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.cp-cover-avatar .avatar-icon {
+  width: 44px;
+  height: 44px;
+  font-size: 1rem;
+}
+
+.cp-cover-titles {
+  min-width: 0;
+}
+
+.cp-display-title {
+  color: var(--foreground);
+  font-size: clamp(1.85rem, 4vw, 2.75rem);
+  font-weight: 300;
+  line-height: 1.05;
+  letter-spacing: -0.035em;
+  overflow-wrap: anywhere;
+}
+
+.cp-cover-subtitle {
+  margin-top: 4px;
+  color: var(--muted);
+  font-size: 0.85rem;
+}
+
+.cp-hero-figure {
+  display: flex;
+  align-items: baseline;
+  gap: 12px;
+  flex-wrap: wrap;
+}
+
+.cp-hero-number {
+  color: var(--primary);
+  font-size: clamp(2.75rem, 6.5vw, 4.75rem);
+  font-weight: 300;
+  line-height: 0.95;
+  letter-spacing: -0.04em;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-hero-unit {
+  color: var(--muted);
+  font-size: 1.05rem;
+  font-weight: 400;
+}
+
+.cp-cover-footer {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+  padding-top: 16px;
+  border-top: 1px solid var(--hairline);
+}
+
+.cp-cover-cell dt {
+  color: var(--faint);
+  font-size: 0.68rem;
+  font-weight: 500;
+}
+
+.cp-cover-cell dd {
+  margin-top: 3px;
+  color: var(--foreground);
+  font-size: 0.95rem;
+  font-weight: 300;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------- Slide 2: Volume & Rhythm -- */
+
+.cp-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cp-sparkline-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cp-sparkline-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  color: var(--faint);
+  font-size: 0.72rem;
+}
+
+.cp-sparkline-readout {
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-sparkline-svg {
+  width: 100%;
+  height: 84px;
+  display: block;
+}
+
+.cp-spark-bar {
+  fill: rgba(255, 255, 255, 0.16);
+  cursor: pointer;
+  transition: fill 140ms ease;
+}
+
+.cp-spark-bar:hover,
+.cp-spark-bar--active {
+  fill: rgba(255, 255, 255, 0.36);
+}
+
+.cp-spark-bar--peak {
+  fill: var(--primary);
+}
+
+.cp-spark-bar:focus-visible {
+  outline: 2px solid var(--primary);
+}
+
+/* ------------------------------------------- Slide 3: Podium & Mix -- */
+
+.cp-mix-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cp-podium {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cp-podium-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cp-podium-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.8rem;
+}
+
+.cp-podium-name {
+  color: var(--foreground);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-rank {
+  color: var(--faint);
+  margin-right: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-podium-count {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-podium-track {
+  height: 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.06);
+  overflow: hidden;
+}
+
+.cp-podium-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+}
+
+.cp-podium-fill--top {
+  background: color-mix(in srgb, var(--primary) 36%, transparent);
+  border: 1px solid var(--primary-ring);
+}
+
+/* ----------------------------------------- Slide 4: Voices & Sidekick -- */
+
+.cp-split-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.cp-voice-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.cp-voice-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.cp-voice-avatar {
+  flex: none;
+}
+
+.cp-voice-avatar .avatar-icon {
+  width: 28px;
+  height: 28px;
+}
+
+.cp-voice-avatar--lg .avatar-icon {
+  width: 40px;
+  height: 40px;
+  font-size: 0.9rem;
+}
+
+.cp-voice-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+}
+
+.cp-focus-summary {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.cp-focus-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.cp-focus-name {
+  display: block;
+  color: var(--foreground);
+  font-size: 1rem;
+  font-weight: 500;
+}
+
+.cp-duo-panel {
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  gap: 10px;
+}
+
+.cp-duo-avatars {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.cp-duo-arrow {
+  color: var(--primary);
+}
+
+.cp-duo-names {
+  color: var(--foreground);
+  font-size: 0.96rem;
+  font-weight: 500;
+}
+
+.cp-habit-list {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.cp-habit-list > div {
+  display: flex;
+  justify-content: space-between;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+  font-size: 0.78rem;
+}
+
+.cp-habit-list dt {
+  color: var(--muted);
+}
+
+.cp-habit-list dd {
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------- Slide 5: Emojis & Words -- */
+
+.cp-reactions-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cp-reaction-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.cp-reaction-tile {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-width: 72px;
+  padding: 10px 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cp-reaction-glyph {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+}
+
+.cp-emoji-img {
+  width: 36px;
+  height: 36px;
+  object-fit: contain;
+}
+
+.cp-emoji-text {
+  font-size: 1.5rem;
+  line-height: 1;
+}
+
+.cp-reaction-count {
+  color: var(--foreground);
+  font-size: 0.76rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-offline-note {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  color: var(--faint);
+  font-size: 0.7rem;
+}
+
+.cp-word-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.cp-word-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 4px;
+  padding: 4px 9px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--foreground);
+  text-decoration: none;
+  transition: border-color 150ms ease, background-color 150ms ease;
+}
+
+.cp-word-chip:hover {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+}
+
+.cp-word-chip sup {
+  color: var(--faint);
+  font-size: 0.65rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-domain-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.cp-domain-list li {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--hairline);
+  font-size: 0.78rem;
+}
+
+.cp-domain-list li:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.cp-domain-name {
+  color: var(--foreground);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* -------------------------------------- Slide 6: Archetype & Moment -- */
+
+.cp-archetype-card {
+  gap: 10px;
+}
+
+.cp-archetype-icon {
+  display: grid;
+  place-items: center;
+  width: 48px;
+  height: 48px;
+  border: 1px solid var(--primary-ring);
+  border-radius: var(--radius-tile);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.cp-archetype-title {
+  color: var(--foreground);
+  font-size: clamp(1.4rem, 2.6vw, 1.85rem);
+  font-weight: 300;
+  line-height: 1.15;
+  letter-spacing: -0.025em;
+}
+
+.cp-archetype-evidence {
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.5;
+}
+
+.cp-highlight-card {
+  gap: 12px;
+}
+
+.cp-highlight-tabs {
+  display: inline-flex;
+  gap: 6px;
+}
+
+.cp-tab-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.03);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-weight: 500;
+}
+
+.cp-tab-chip[aria-selected="true"] {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.cp-moment-body {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cp-moment-meta {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 0.76rem;
+}
+
+.cp-moment-meta strong {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.cp-moment-meta span {
+  color: var(--faint);
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-moment-quote {
+  padding-left: 10px;
+  border-left: 2px solid var(--primary-ring);
+  color: var(--muted);
+  font-size: 0.82rem;
+  line-height: 1.55;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------ Slide 7: Shareable Card Preview -- */
+
+.cp-share-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 0.85fr);
+  gap: 18px;
+  align-items: start;
+}
+
+.cp-card-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 18px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-tile);
+  background:
+    radial-gradient(circle at 12% 10%, rgba(139, 168, 156, 0.16), transparent 52%),
+    radial-gradient(circle at 90% 18%, rgba(96, 125, 113, 0.14), transparent 48%),
+    #191919;
+  box-shadow: none;
+}
+
+.cp-card-preview--portrait {
+  aspect-ratio: 4 / 5;
+}
+
+.cp-card-preview--landscape {
+  aspect-ratio: 16 / 10;
+}
+
+.cp-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cp-card-kicker {
+  color: var(--primary);
+  font-size: 0.65rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+}
+
+.cp-card-scope {
+  padding: 2px 8px;
+  border: 1px solid rgba(139, 168, 156, 0.38);
+  border-radius: var(--radius-chip);
+  background: rgba(96, 125, 113, 0.22);
+  color: #8ba89c;
+  font-size: 0.64rem;
+  font-weight: 500;
+  max-width: 55%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-card-title {
+  color: var(--foreground);
+  font-size: 1.2rem;
+  font-weight: 300;
+  line-height: 1.15;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-card-hero {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.cp-card-hero strong {
+  color: var(--primary);
+  font-size: 2.15rem;
+  font-weight: 300;
+  line-height: 1;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-card-hero span {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.cp-card-badge {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px 10px;
+  border: 1px solid var(--primary-ring);
+  border-radius: var(--radius-inner);
+  background: var(--primary-soft);
+}
+
+.cp-card-badge strong {
+  color: var(--foreground);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+.cp-card-badge span {
+  color: var(--muted);
+  font-size: 0.68rem;
+}
+
+.cp-card-stats,
+.cp-card-highlights {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.cp-card-stats > div,
+.cp-card-highlights > div {
+  padding: 8px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cp-card-stats span,
+.cp-card-highlights span {
+  display: block;
+  color: var(--faint);
+  font-size: 0.62rem;
+}
+
+.cp-card-stats strong,
+.cp-card-highlights strong {
+  display: block;
+  margin-top: 2px;
+  color: var(--foreground);
+  font-size: 0.84rem;
+  font-weight: 400;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-card-emojis {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cp-card-emoji-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-card-emoji-item .cp-emoji-img {
+  width: 18px;
+  height: 18px;
+}
+
+.cp-card-emoji-item .cp-emoji-text {
+  font-size: 0.95rem;
+}
+
+.cp-card-footer {
+  margin-top: auto;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+  display: flex;
+  justify-content: space-between;
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 0.62rem;
+}
+
+.cp-share-actions {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cp-share-aspect {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 4px;
+}
+
+.cp-share-actions .primary-button,
+.cp-share-actions .glass-button {
+  width: 100%;
+  justify-content: center;
+}
+
+/* ----------------------------------------------------- All-cards grid -- */
+
+.checkpoint-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 14px;
+}
+
+.cp-grid-card {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  padding: 18px 20px;
+  border: 1px solid var(--glass-edge);
+  border-radius: var(--radius-tile);
+  background: var(--glass);
+  backdrop-filter: var(--glass-blur);
+  -webkit-backdrop-filter: var(--glass-blur);
+  box-shadow: none;
+}
+
+.cp-grid-card--wide {
+  grid-column: 1 / -1;
+}
+
+.cp-grid-card-num {
+  padding-bottom: 10px;
+  border-bottom: 1px solid var(--hairline);
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+}
+
+/* --------------------------------------------------------- Responsive -- */
+
+@media (max-width: 860px) {
+  .checkpoint-grid,
+  .cp-share-layout {
+    grid-template-columns: 1fr;
+  }
+
+  .cp-mix-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .checkpoint-toolbar {
+    align-items: stretch;
+  }
+
+  .cp-toolbar-left,
+  .cp-toolbar-right {
+    width: 100%;
+    justify-content: space-between;
+  }
+
+  .cp-author-select {
+    flex: 1 1 100%;
+  }
+
+  .checkpoint-stage {
+    padding: 16px;
+    min-height: 26rem;
+  }
+
+  .cp-cover-footer,
+  .cp-kpi-grid,
+  .cp-split-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .cp-controls {
+    flex-direction: column;
+    align-items: stretch;
+  }
+
+  .cp-control-buttons {
+    justify-content: space-between;
+  }
+}
+
+/* ----------------------------------------------------- Reduced motion -- */
+
+@media (prefers-reduced-motion: reduce) {
+  .cp-stage-body {
+    animation: none !important;
+  }
+
+  .cp-progress-segment--active .cp-progress-fill--animating {
+    animation: none !important;
+    width: 100%;
+  }
+}

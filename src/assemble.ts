@@ -8,13 +8,47 @@
  * toward older messages, and each page is newest-first.
  */
 import { createReadStream } from "node:fs";
-import { mkdir, open, readdir, readFile, rename, stat } from "node:fs/promises";
+import {
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  type FileHandle,
+} from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import { toSnowflake } from "./util.js";
 import type { SlimMessage } from "./schema.js";
 
 const PAGE_PATTERN = /^r(\d+)_(\d+)\.json$/;
+const WRITE_BUFFER_BYTES = 256 * 1024;
+const MAX_OPEN_MERGE_STREAMS = 128;
+
+class BufferedFileWriter {
+  private chunks: string[] = [];
+  private bufferedChars = 0;
+
+  constructor(private readonly handle: FileHandle) {}
+
+  async write(chunk: string): Promise<void> {
+    this.chunks.push(chunk);
+    this.bufferedChars += chunk.length;
+    if (this.bufferedChars >= WRITE_BUFFER_BYTES) {
+      await this.flush();
+    }
+  }
+
+  async flush(): Promise<void> {
+    if (!this.chunks.length) return;
+    const payload = this.chunks.join("");
+    this.chunks = [];
+    this.bufferedChars = 0;
+    await this.handle.write(payload);
+  }
+}
 
 export class AssemblyError extends Error {
   constructor(message: string) {
@@ -69,8 +103,10 @@ async function rangeDir(
   return ranges;
 }
 
-async function* iterMessages(pagesDir: string): AsyncGenerator<SlimMessage> {
-  const ranges = await rangeDir(pagesDir);
+async function* iterMessages(
+  pagesDir: string,
+  ranges: Map<number, Array<[number, string]>>
+): AsyncGenerator<SlimMessage> {
   const indices = [...ranges.keys()].sort((a, b) => a - b);
   for (const rangeIndex of indices) {
     const rows = [...(ranges.get(rangeIndex) ?? [])].sort(
@@ -149,18 +185,24 @@ export async function assemble(
   const tmpPath = `${outPath}.tmp`;
   await ensureParent(outPath);
   const handle = await open(tmpPath, "w");
+  const writer = new BufferedFileWriter(handle);
   let first = true;
   try {
-    await handle.write(metadataPrefix(metadata));
-    for await (const message of iterMessages(pagesDir)) {
+    await writer.write(metadataPrefix(metadata));
+    for await (const message of iterMessages(pagesDir, ranges)) {
       emit(message, result, state, authorId);
-      if (!first) await handle.write(",\n");
-      await handle.write("    " + JSON.stringify(message));
+      if (!first) await writer.write(",\n");
+      await writer.write("    " + JSON.stringify(message));
       first = false;
     }
-    await handle.write("\n  ]\n}\n");
+    await writer.write("\n  ]\n}\n");
+    await writer.flush();
+  } catch (err) {
+    await handle.close().catch(() => {});
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
   } finally {
-    await handle.close();
+    await handle.close().catch(() => {});
   }
   await rename(tmpPath, outPath);
   result.sizeBytes = (await stat(outPath)).size;
@@ -180,13 +222,19 @@ export async function assembleLines(
   const tmpPath = `${outPath}.tmp`;
   await ensureParent(outPath);
   const handle = await open(tmpPath, "w");
+  const writer = new BufferedFileWriter(handle);
   try {
-    for await (const message of iterMessages(pagesDir)) {
+    for await (const message of iterMessages(pagesDir, ranges)) {
       emit(message, result, state, authorId);
-      await handle.write(JSON.stringify(message) + "\n");
+      await writer.write(JSON.stringify(message) + "\n");
     }
+    await writer.flush();
+  } catch (err) {
+    await handle.close().catch(() => {});
+    await rm(tmpPath, { force: true }).catch(() => {});
+    throw err;
   } finally {
-    await handle.close();
+    await handle.close().catch(() => {});
   }
   await rename(tmpPath, outPath);
   result.sizeBytes = (await stat(outPath)).size;
@@ -194,13 +242,16 @@ export async function assembleLines(
 }
 
 async function* readLines(path: string): AsyncGenerator<SlimMessage> {
-  const reader = createInterface({
-    input: createReadStream(path, { encoding: "utf8" }),
-    crlfDelay: Infinity,
-  });
-  for await (const line of reader) {
-    const text = line.trim();
-    if (text) yield JSON.parse(text) as SlimMessage;
+  const stream = createReadStream(path, { encoding: "utf8" });
+  const reader = createInterface({ input: stream, crlfDelay: Infinity });
+  try {
+    for await (const line of reader) {
+      const text = line.trim();
+      if (text) yield JSON.parse(text) as SlimMessage;
+    }
+  } finally {
+    reader.close();
+    stream.destroy();
   }
 }
 
@@ -250,48 +301,32 @@ function heapPop(heap: HeapEntry[]): HeapEntry | undefined {
   return top;
 }
 
-/**
- * Merge per-channel JSONL files into one chronological export. Snowflakes are
- * globally monotonic, so ordering by message id interleaves channels. Equal
- * ids are counted as duplicates and skipped.
- */
-export async function mergeLines(
-  paths: string[],
-  outPath: string,
-  metadata: Record<string, unknown>
-): Promise<AssemblyResult> {
-  const result = emptyResult();
-  const state: EmitState = { previousId: 0n, seen: null };
+async function mergeToJsonl(paths: string[], outPath: string): Promise<void> {
   const heap: HeapEntry[] = [];
-  for (const path of paths) {
-    const iterator = readLines(path);
-    const first = await iterator.next();
-    if (!first.done) {
-      heapPush(heap, {
-        id: toSnowflake(first.value.id ?? "0"),
-        message: first.value,
-        iterator,
-      });
-    }
-  }
-
-  const tmpPath = `${outPath}.tmp`;
+  const iterators: Array<AsyncGenerator<SlimMessage>> = [];
   await ensureParent(outPath);
-  const handle = await open(tmpPath, "w");
-  let first = true;
+  const handle = await open(outPath, "w");
+  const writer = new BufferedFileWriter(handle);
+  let previousId = 0n;
   try {
-    await handle.write(metadataPrefix(metadata));
+    for (const path of paths) {
+      const iterator = readLines(path);
+      iterators.push(iterator);
+      const first = await iterator.next();
+      if (!first.done) {
+        heapPush(heap, {
+          id: toSnowflake(first.value.id ?? "0"),
+          message: first.value,
+          iterator,
+        });
+      }
+    }
     while (heap.length) {
       const entry = heapPop(heap);
       if (!entry) break;
-      const messageId = toSnowflake(entry.message.id ?? "0");
-      if (messageId === state.previousId) {
-        result.duplicateIds += 1;
-      } else {
-        emit(entry.message, result, state, null);
-        if (!first) await handle.write(",\n");
-        await handle.write("    " + JSON.stringify(entry.message));
-        first = false;
+      if (entry.id !== previousId) {
+        previousId = entry.id;
+        await writer.write(JSON.stringify(entry.message) + "\n");
       }
       const next = await entry.iterator.next();
       if (!next.done) {
@@ -302,11 +337,104 @@ export async function mergeLines(
         });
       }
     }
-    await handle.write("\n  ]\n}\n");
+    await writer.flush();
   } finally {
-    await handle.close();
+    await Promise.all(iterators.map((it) => it.return?.(undefined).catch(() => {})));
+    await handle.close().catch(() => {});
   }
-  await rename(tmpPath, outPath);
-  result.sizeBytes = (await stat(outPath)).size;
-  return result;
+}
+
+/**
+ * Merge per-channel JSONL files into one chronological export. Snowflakes are
+ * globally monotonic, so ordering by message id interleaves channels. Equal
+ * ids are counted as duplicates and skipped.
+ */
+export async function mergeLines(
+  paths: string[],
+  outPath: string,
+  metadata: Record<string, unknown>
+): Promise<AssemblyResult> {
+  const tempFiles: string[] = [];
+  let inputs = paths;
+  try {
+    let pass = 0;
+    while (inputs.length > MAX_OPEN_MERGE_STREAMS) {
+      const nextInputs: string[] = [];
+      for (let i = 0; i < inputs.length; i += MAX_OPEN_MERGE_STREAMS) {
+        const batch = inputs.slice(i, i + MAX_OPEN_MERGE_STREAMS);
+        if (batch.length === 1) {
+          nextInputs.push(batch[0]);
+          continue;
+        }
+        const mergedPath = `${outPath}.merge.${pass}.${nextInputs.length}.jsonl`;
+        tempFiles.push(mergedPath);
+        await mergeToJsonl(batch, mergedPath);
+        nextInputs.push(mergedPath);
+      }
+      inputs = nextInputs;
+      pass += 1;
+    }
+
+    const result = emptyResult();
+    const state: EmitState = { previousId: 0n, seen: null };
+    const heap: HeapEntry[] = [];
+    const iterators: Array<AsyncGenerator<SlimMessage>> = [];
+
+    const tmpPath = `${outPath}.tmp`;
+    await ensureParent(outPath);
+    const handle = await open(tmpPath, "w");
+    const writer = new BufferedFileWriter(handle);
+    let first = true;
+    try {
+      for (const path of inputs) {
+        const iterator = readLines(path);
+        iterators.push(iterator);
+        const head = await iterator.next();
+        if (!head.done) {
+          heapPush(heap, {
+            id: toSnowflake(head.value.id ?? "0"),
+            message: head.value,
+            iterator,
+          });
+        }
+      }
+      await writer.write(metadataPrefix(metadata));
+      while (heap.length) {
+        const entry = heapPop(heap);
+        if (!entry) break;
+        if (entry.id === state.previousId) {
+          result.duplicateIds += 1;
+        } else {
+          emit(entry.message, result, state, null);
+          if (!first) await writer.write(",\n");
+          await writer.write("    " + JSON.stringify(entry.message));
+          first = false;
+        }
+        const next = await entry.iterator.next();
+        if (!next.done) {
+          heapPush(heap, {
+            id: toSnowflake(next.value.id ?? "0"),
+            message: next.value,
+            iterator: entry.iterator,
+          });
+        }
+      }
+      await writer.write("\n  ]\n}\n");
+      await writer.flush();
+    } catch (err) {
+      await handle.close().catch(() => {});
+      await rm(tmpPath, { force: true }).catch(() => {});
+      throw err;
+    } finally {
+      await Promise.all(iterators.map((it) => it.return?.(undefined).catch(() => {})));
+      await handle.close().catch(() => {});
+    }
+    await rename(tmpPath, outPath);
+    result.sizeBytes = (await stat(outPath)).size;
+    return result;
+  } finally {
+    await Promise.all(
+      tempFiles.map((file) => rm(file, { force: true }).catch(() => {}))
+    );
+  }
 }

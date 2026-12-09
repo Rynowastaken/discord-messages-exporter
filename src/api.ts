@@ -54,10 +54,11 @@ export interface DiscordMessage {
   embeds?: unknown[];
   sticker_items?: unknown[];
   reactions?: Array<{
-    emoji?: { name?: string | null; id?: string | null };
+    emoji?: { name?: string | null; id?: string | null; animated?: boolean };
     count?: number;
   }>;
   message_reference?: unknown;
+  message_snapshots?: unknown[];
   referenced_message?: {
     id?: string;
     author?: DiscordUser;
@@ -122,7 +123,14 @@ export class RateLimiter {
     this.interval = 1000 / rate;
   }
 
-  async wait(): Promise<void> {
+  pauseUntil(untilMs: number): void {
+    if (!this.started || untilMs > this.next) {
+      this.started = true;
+      this.next = untilMs;
+    }
+  }
+
+  async wait(signal?: AbortSignal): Promise<void> {
     const now = performance.now();
     if (!this.started) {
       this.started = true;
@@ -132,8 +140,26 @@ export class RateLimiter {
     const target = this.next;
     this.next += this.interval;
     const delay = target - performance.now();
-    if (delay > 0) await sleep(delay);
+    if (delay > 0) await sleep(delay, signal);
   }
+}
+
+interface BucketState {
+  remaining: number;
+  resetAt: number;
+}
+
+function routeBucketKey(path: string): string {
+  // Discord rate-limit buckets are keyed by route + major parameter (channel/guild).
+  return path.replace(
+    /(\/(?:messages|members|users|webhooks|reactions)\/)(\d+)/g,
+    "$1:id"
+  );
+}
+
+function backoffWithJitter(attempt: number, baseMs = 1000, capMs = 30_000): number {
+  const exp = Math.min(baseMs * 2 ** attempt, capMs);
+  return exp * (0.5 + Math.random() * 0.5);
 }
 
 export interface DiscordClientOptions {
@@ -151,6 +177,9 @@ export class DiscordClient {
   private readonly maxRetries: number;
   private readonly userAgent: string;
   private readonly limiter: RateLimiter;
+  private readonly routeToBucket = new Map<string, string>();
+  private readonly buckets = new Map<string, BucketState>();
+  private globalResetAt = 0;
   requests = 0;
   rateLimited = 0;
 
@@ -173,9 +202,48 @@ export class DiscordClient {
     };
   }
 
+  private async waitForRateLimits(
+    routeKey: string,
+    signal?: AbortSignal
+  ): Promise<void> {
+    for (;;) {
+      const now = performance.now();
+      let waitMs = this.globalResetAt - now;
+      const bucketId = this.routeToBucket.get(routeKey);
+      if (bucketId) {
+        const state = this.buckets.get(bucketId);
+        if (state && state.remaining <= 0 && state.resetAt > now) {
+          waitMs = Math.max(waitMs, state.resetAt - now);
+        }
+      }
+      if (waitMs > 0) {
+        await sleep(waitMs, signal);
+        continue;
+      }
+      break;
+    }
+    await this.limiter.wait(signal);
+  }
+
+  private updateBucketHeaders(routeKey: string, headers: Headers): void {
+    const bucketId = headers.get("x-ratelimit-bucket");
+    const remainingRaw = headers.get("x-ratelimit-remaining");
+    const resetAfterRaw = headers.get("x-ratelimit-reset-after");
+    if (!bucketId || remainingRaw === null || resetAfterRaw === null) return;
+    const remaining = Number(remainingRaw);
+    const resetAfterSec = Number(resetAfterRaw);
+    if (!Number.isFinite(remaining) || !Number.isFinite(resetAfterSec)) return;
+    this.routeToBucket.set(routeKey, bucketId);
+    this.buckets.set(bucketId, {
+      remaining,
+      resetAt: performance.now() + resetAfterSec * 1000 + 50,
+    });
+  }
+
   async get<T>(
     path: string,
-    params: Record<string, string | number | bigint | null | undefined> = {}
+    params: Record<string, string | number | bigint | null | undefined> = {},
+    options: { signal?: AbortSignal } = {}
   ): Promise<T> {
     const url = new URL(API_BASE + path);
     for (const [key, value] of Object.entries(params)) {
@@ -183,15 +251,34 @@ export class DiscordClient {
         url.searchParams.set(key, String(value));
       }
     }
+    const routeKey = routeBucketKey(path);
+    const externalSignal = options.signal;
 
     let lastError: string | null = null;
     for (let attempt = 0; attempt < this.maxRetries; attempt += 1) {
-      await this.limiter.wait();
+      if (externalSignal?.aborted) {
+        throw externalSignal.reason instanceof Error
+          ? externalSignal.reason
+          : new Error("aborted");
+      }
+      await this.waitForRateLimits(routeKey, externalSignal);
       try {
+        const timeoutSignal = AbortSignal.timeout(this.timeoutMs);
+        const signal = externalSignal
+          ? AbortSignal.any([externalSignal, timeoutSignal])
+          : timeoutSignal;
         const response = await fetch(url, {
           headers: this.headers(),
-          signal: AbortSignal.timeout(this.timeoutMs),
+          signal,
         });
+        this.updateBucketHeaders(routeKey, response.headers);
+        if (response.status === 202) {
+          // Discord returns 202 while building a channel/guild search index.
+          const body = await response.text();
+          const delayMs = this.retryAfter(body, response.headers, attempt) * 1000;
+          await sleep(delayMs, externalSignal);
+          continue;
+        }
         if (response.ok) {
           this.requests += 1;
           return (await response.json()) as T;
@@ -199,19 +286,36 @@ export class DiscordClient {
         const body = await response.text();
         if (response.status === 429) {
           this.rateLimited += 1;
-          await sleep(this.retryAfter(body, attempt) * 1000);
+          const delayMs = this.retryAfter(body, response.headers, attempt) * 1000;
+          const until = performance.now() + delayMs;
+          const isGlobal =
+            response.headers.get("x-ratelimit-global") === "true" ||
+            this.isGlobalRateLimit(body);
+          if (isGlobal) {
+            this.globalResetAt = Math.max(this.globalResetAt, until);
+            this.limiter.pauseUntil(until);
+          } else {
+            const bucketId =
+              response.headers.get("x-ratelimit-bucket") ??
+              this.routeToBucket.get(routeKey) ??
+              routeKey;
+            this.routeToBucket.set(routeKey, bucketId);
+            this.buckets.set(bucketId, { remaining: 0, resetAt: until });
+          }
+          await sleep(delayMs, externalSignal);
           continue;
         }
         if ([500, 502, 503, 504].includes(response.status)) {
           lastError = `HTTP ${response.status}`;
-          await sleep(Math.min(1.5 * (attempt + 1), 15) * 1000);
+          await sleep(backoffWithJitter(attempt, 1000, 30_000), externalSignal);
           continue;
         }
         throw new DiscordError(response.status, body, url.toString());
       } catch (err) {
         if (err instanceof DiscordError) throw err;
+        if (externalSignal?.aborted) throw err;
         lastError = err instanceof Error ? err.message : String(err);
-        await sleep(Math.min(1 * (attempt + 1), 10) * 1000);
+        await sleep(backoffWithJitter(attempt, 750, 20_000), externalSignal);
       }
     }
     throw new DiscordError(
@@ -221,13 +325,34 @@ export class DiscordClient {
     );
   }
 
-  private retryAfter(body: string, attempt: number): number {
+  private isGlobalRateLimit(body: string): boolean {
+    try {
+      const parsed = JSON.parse(body) as { global?: boolean };
+      return parsed.global === true;
+    } catch {
+      return false;
+    }
+  }
+
+  private retryAfter(body: string, headers: Headers, attempt: number): number {
+    const jitter = Math.random() * 0.25;
     try {
       const parsed = JSON.parse(body) as { retry_after?: number };
-      return Number(parsed.retry_after ?? 1) + 0.3 + attempt * 0.1;
+      if (typeof parsed.retry_after === "number" && Number.isFinite(parsed.retry_after)) {
+        return Math.max(0.1, parsed.retry_after) + 0.15 + jitter;
+      }
     } catch {
-      return 1 + attempt * 0.5;
+      // Fall through to header inspection.
     }
+    const headerVal =
+      headers.get("x-ratelimit-reset-after") ?? headers.get("retry-after");
+    if (headerVal !== null) {
+      const parsedHeader = Number(headerVal);
+      if (Number.isFinite(parsedHeader) && parsedHeader > 0) {
+        return parsedHeader + 0.15 + jitter;
+      }
+    }
+    return Math.min(1 * 2 ** attempt, 30) * (0.5 + Math.random() * 0.5);
   }
 
   me(): Promise<DiscordUser> {
@@ -254,12 +379,17 @@ export class DiscordClient {
   messagesBefore(
     channelId: string | number,
     before?: bigint | string | number | null,
-    limit = 100
+    limit = 100,
+    signal?: AbortSignal
   ): Promise<DiscordMessage[]> {
-    return this.get<DiscordMessage[]>(`/channels/${channelId}/messages`, {
-      limit,
-      before: before === null || before === undefined ? undefined : String(before),
-    });
+    return this.get<DiscordMessage[]>(
+      `/channels/${channelId}/messages`,
+      {
+        limit,
+        before: before === null || before === undefined ? undefined : String(before),
+      },
+      { signal }
+    );
   }
 
   search(

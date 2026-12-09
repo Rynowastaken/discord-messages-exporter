@@ -8,6 +8,7 @@
  * argv, environment, or any log.
  */
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { RUNS_DIR } from "./paths.js";
@@ -58,6 +59,7 @@ $plain = [Security.Cryptography.ProtectedData]::Unprotect($encrypted, $entropy, 
 `;
 
 let cachedKind: TokenStorage | null = null;
+let initPromise: Promise<TokenStorage> | null = null;
 
 function run(
   command: string,
@@ -180,6 +182,79 @@ function windowsDpapiWorks(): boolean {
   );
 }
 
+async function linuxKeychainWorksAsync(): Promise<boolean> {
+  const probeValue = `probe-${process.pid}-${Date.now()}`;
+  const write = await run(
+    "secret-tool",
+    [
+      "store",
+      "--label",
+      "discord-author-export keychain probe",
+      "service",
+      "__discord_author_export_probe__",
+      "account",
+      "probe",
+    ],
+    probeValue,
+    4000
+  );
+  let works = write.code === 0;
+  if (works) {
+    const read = await run(
+      "secret-tool",
+      [
+        "lookup",
+        "service",
+        "__discord_author_export_probe__",
+        "account",
+        "probe",
+      ],
+      undefined,
+      4000
+    );
+    works = read.code === 0 && read.stdout.trim() === probeValue;
+  }
+  await run(
+    "secret-tool",
+    [
+      "clear",
+      "service",
+      "__discord_author_export_probe__",
+      "account",
+      "probe",
+    ],
+    undefined,
+    4000
+  );
+  return works;
+}
+
+async function windowsDpapiWorksAsync(): Promise<boolean> {
+  const probe = await runPowerShell(DPAPI_PROBE, "", 10000);
+  return probe.code === 0 && probe.stdout.trim() === "probe";
+}
+
+/** Asynchronously probe protected storage once at startup to avoid blocking the event loop. */
+export async function initTokenStorage(): Promise<TokenStorage> {
+  if (cachedKind) return cachedKind;
+  if (initPromise) return initPromise;
+  initPromise = (async () => {
+    if (process.platform === "linux") {
+      cachedKind = (await linuxKeychainWorksAsync()) ? "os-keychain" : "memory";
+    } else if (process.platform === "win32") {
+      cachedKind = (await windowsDpapiWorksAsync()) ? "encrypted-file" : "memory";
+    } else {
+      cachedKind = "memory";
+    }
+    return cachedKind;
+  })();
+  try {
+    return await initPromise;
+  } finally {
+    initPromise = null;
+  }
+}
+
 export function tokenStorage(): TokenStorage {
   if (cachedKind) return cachedKind;
   if (process.platform === "linux") {
@@ -235,7 +310,7 @@ async function readEncryptedToken(): Promise<StoredToken | null> {
 }
 
 export async function readStoredToken(): Promise<StoredToken | null> {
-  const kind = tokenStorage();
+  const kind = await initTokenStorage();
   if (kind === "os-keychain") return readKeychainToken();
   if (kind === "encrypted-file") return readEncryptedToken();
   return null;
@@ -264,27 +339,27 @@ async function writeEncryptedToken(value: StoredToken): Promise<boolean> {
   if (result.code !== 0) return false;
   const encoded = result.stdout.trim();
   if (!encoded) return false;
+  const temp = `${TOKEN_PATH}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
   try {
     await mkdir(dirname(TOKEN_PATH), { recursive: true });
-    const temp = `${TOKEN_PATH}.tmp`;
     await writeFile(temp, encoded, { encoding: "utf8", mode: 0o600 });
-    await rm(TOKEN_PATH, { force: true });
     await rename(temp, TOKEN_PATH);
     return true;
   } catch {
+    await rm(temp, { force: true }).catch(() => undefined);
     return false;
   }
 }
 
 export async function writeStoredToken(value: StoredToken): Promise<boolean> {
-  const kind = tokenStorage();
+  const kind = await initTokenStorage();
   if (kind === "os-keychain") return writeKeychainToken(value);
   if (kind === "encrypted-file") return writeEncryptedToken(value);
   return false;
 }
 
 export async function clearStoredToken(): Promise<void> {
-  const kind = tokenStorage();
+  const kind = await initTokenStorage();
   if (kind === "os-keychain") {
     await run("secret-tool", [
       "clear",

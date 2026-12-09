@@ -773,4 +773,85 @@ describe("browse API", () => {
     });
     assert.equal(response.status, 403);
   });
+
+  test("serves /api/exports/:id/checkpoint with year/author validation", async () => {
+    const unknown = await fetch(base + "/api/exports/does-not-exist/checkpoint");
+    assert.equal(unknown.status, 404);
+
+    const payload = JSON.stringify({
+      export_metadata: {
+        mode: "server",
+        guild: { id: "777", name: "API Checkpoint Guild" },
+        channels: [{ id: "c1", name: "general", status: "done" }],
+        target_user_id: null,
+      },
+      messages: [
+        {
+          id: "501",
+          channel_id: "c1",
+          timestamp: "2026-02-01T12:00:00Z",
+          author: { id: "u1", username: "alice", global_name: "Alice" },
+          content: "hello checkpoint api",
+          attachments: [],
+          reactions: [],
+          edited_timestamp: null,
+          message_reference: null,
+          referenced_message: null,
+          embeds: [],
+          stickers: [],
+        },
+      ],
+    });
+
+    const importedRes = await fetch(base + "/api/exports/import", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Export-Name": "checkpoint-fixture.json",
+      },
+      body: payload,
+    });
+    assert.equal(importedRes.status, 202);
+    const importedBody = (await importedRes.json()) as {
+      export: { id: string };
+    };
+    const exportId = importedBody.export.id;
+
+    try {
+      let ready = false;
+      for (let i = 0; i < 60; i += 1) {
+        const check = await fetch(
+          `${base}/api/exports/${encodeURIComponent(exportId)}/checkpoint?year=2026&author=u1`
+        );
+        if (check.status === 200) {
+          const body = (await check.json()) as {
+            export: { id: string };
+            checkpoint: {
+              year: number | null;
+              focus_author: { id: string } | null;
+              stats: { total: number };
+            };
+          };
+          assert.equal(body.export.id, exportId);
+          assert.equal(body.checkpoint.year, 2026);
+          assert.equal(body.checkpoint.focus_author?.id, "u1");
+          assert.equal(body.checkpoint.stats.total, 1);
+          ready = true;
+          break;
+        }
+        assert.equal(check.status, 409);
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.equal(ready, true, "expected checkpoint endpoint to become ready");
+
+      const badYear = await fetch(
+        `${base}/api/exports/${encodeURIComponent(exportId)}/checkpoint?year=26`
+      );
+      assert.equal(badYear.status, 400);
+    } finally {
+      await fetch(`${base}/api/exports/${encodeURIComponent(exportId)}`, {
+        method: "DELETE",
+      });
+    }
+  });
 });

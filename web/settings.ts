@@ -5,7 +5,8 @@
  * appearance block mirrors the NUTC portal's theme controls: a generated
  * palette plus an optional background image with its own brightness and blur.
  */
-import { access, mkdir, readFile, rename, unlink, writeFile } from "node:fs/promises";
+import { randomBytes } from "node:crypto";
+import { access, mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -76,16 +77,30 @@ let settings: StoredSettings = {
 function expandPath(value: string): string {
   const trimmed = value.trim();
   if (!trimmed) return "";
+  if (trimmed.includes("\0")) {
+    throw new Error("Invalid folder path.");
+  }
   const expanded =
     trimmed === "~"
       ? homedir()
-      : trimmed.startsWith("~/")
+      : trimmed.startsWith("~/") || trimmed.startsWith("~\\")
         ? join(homedir(), trimmed.slice(2))
         : trimmed;
   if (!isAbsolute(expanded)) {
     throw new Error("Use an absolute folder path, or leave it blank for the default.");
   }
   return resolve(expanded);
+}
+
+async function atomicWrite(target: string, data: string | Buffer): Promise<void> {
+  const tmp = `${target}.${process.pid}.${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    await writeFile(tmp, data);
+    await rename(tmp, target);
+  } catch (err) {
+    await rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 function clampNumber(
@@ -283,9 +298,7 @@ export async function saveSettings(input: {
 
   await mkdir(dirname(SETTINGS_PATH), { recursive: true });
   if (backgroundBytes) {
-    const tmp = `${BACKGROUND_PATH}.tmp`;
-    await writeFile(tmp, backgroundBytes);
-    await rename(tmp, BACKGROUND_PATH);
+    await atomicWrite(BACKGROUND_PATH, backgroundBytes);
   } else if (clearBackground) {
     await unlink(BACKGROUND_PATH).catch(() => undefined);
   }
@@ -295,9 +308,7 @@ export async function saveSettings(input: {
     appearance,
     background,
   };
-  const tmp = `${SETTINGS_PATH}.tmp`;
-  await writeFile(tmp, JSON.stringify(next, null, 2), "utf8");
-  await rename(tmp, SETTINGS_PATH);
+  await atomicWrite(SETTINGS_PATH, JSON.stringify(next, null, 2));
   settings = next;
   return currentSettings();
 }

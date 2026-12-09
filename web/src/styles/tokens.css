@@ -1,79 +1,207 @@
-/*
- * Discord Messages Exporter · Console — design tokens and base layer.
- * Inherited from the NUTC portal: flat tinted-glass panes over a dark plum
- * canvas, Albert Sans Light, one pink primary that owns live/current states.
- */
-
-@font-face {
-  font-family: "Albert Sans";
-  src: url("/fonts/albert-sans.woff2") format("woff2");
-  font-weight: 100 900;
-  font-style: normal;
-  font-display: swap;
-  unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6,
-    U+02DA, U+02DC, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212,
-    U+2215, U+FEFF, U+FFFD;
-}
+/* ==========================================================================
+   Wenku8 Archive Design + Liquid Glass — Design Tokens & Base Reset
+   Default: Warm Paper (Light)  |  Alternate: Dark Ink ([data-theme="dark"])
+   ========================================================================== */
 
 :root {
-  color-scheme: dark;
+  color-scheme: light;
 
-  /* Palette */
-  --canvas: #141018;
-  --foreground: #f7f1f6;
-  --muted: rgba(247, 241, 246, .72);
-  --faint: rgba(247, 241, 246, .62);
+  /* ── Canvas & Tier 1 Architectural Surfaces (Warm Paper) ── */
+  --page-start: #fdfcfa;
+  --page-end: #f4f3ef;
+  --bg: #f4f3ef;
+  --surface: #fdfcfa;
+  --surface-raised: #f8f6f1;
+  --surface-hover: #f0eee7;
+  --surface-active: #e9e6dd;
+  --milk: #fefdf8;
+  --field-bg: #ebe9e2;
+  --field-bg-hover: #e4e1d8;
 
-  --primary: #f0a8c8;
-  --primary-soft: color-mix(in srgb, var(--primary) 14%, transparent);
-  --primary-ring: color-mix(in srgb, var(--primary) 42%, transparent);
+  /* ── Typography Ink Hierarchy ── */
+  --ink: #181818;
+  --ink-2: #4a4a48;
+  --ink-3: #6e6d68;
+  --ink-inverse: #fdfcfa;
 
-  --accent: #e8b86d;
+  /* ── Architectural Hairlines & Rules ── */
+  --hairline: rgba(24, 24, 24, 0.11);
+  --hairline-strong: rgba(24, 24, 24, 0.22);
+  --hairline-subtle: rgba(24, 24, 24, 0.06);
+
+  /* ── OKLCH Palette Defaults (overridden at runtime by appearance.ts) ── */
+  --primary: #4c6b5f;
+  --accent: #607d71;
+  --secondary: #2d2d2d;
+  --danger: #b93840;
+  --neutral: #f4f3ef;
+  --warn: #a66a14;
+  --ok: #2e7d56;
+
+  --primary-soft: color-mix(in srgb, var(--primary) 13%, transparent);
+  --primary-ring: color-mix(in srgb, var(--primary) 38%, transparent);
   --accent-soft: color-mix(in srgb, var(--accent) 12%, transparent);
+  --danger-soft: color-mix(in srgb, var(--danger) 12%, transparent);
+  --warn-soft: color-mix(in srgb, var(--warn) 13%, transparent);
+  --ok-soft: color-mix(in srgb, var(--ok) 13%, transparent);
 
-  --secondary: #51314a;
-  --neutral: #151018;
-  --danger: #f07178;
-  --danger-ink: color-mix(in srgb, var(--danger) 67%, white);
-
-  /* Theme controls, kept in sync with the generated palette. */
   --control-bg: var(--primary);
   --control-border: color-mix(in srgb, var(--primary) 72%, transparent);
+  --control-text: #fdfcfa;
   --control-hover-bg: var(--accent);
   --control-hover-border: color-mix(in srgb, var(--accent) 78%, transparent);
-  --control-hover-text: #17121b;
+  --control-hover-text: #fdfcfa;
 
-  /* Glass material */
-  --glass: rgba(18, 15, 22, .46);
-  --glass-edge: rgba(255, 255, 255, .12);
-  --glass-edge-hover: rgba(255, 255, 255, .24);
-  --hairline: rgba(255, 255, 255, .08);
-  --glass-blur: blur(20px) saturate(160%);
+  --backdrop-primary: var(--primary);
+  --backdrop-accent: var(--accent);
 
-  /* Ink on primary fills */
-  --control-text: #17121b;
+  /* ── Tier 2 Liquid Glass Optics (glass_optics.dart · n = 1.33, upper-left light) ── */
+  --glass-fill: rgba(254, 253, 248, 0.64);
+  --glass-fill-hover: rgba(254, 253, 248, 0.80);
+  --glass-fill-active: rgba(254, 253, 248, 0.88);
+  --glass-fill-primary: color-mix(in srgb, var(--primary) 86%, var(--milk));
+  --glass-fill-primary-hover: color-mix(in srgb, var(--accent) 90%, var(--milk));
+  --glass-fill-danger: color-mix(in srgb, var(--danger) 86%, var(--milk));
+  --glass-fill-danger-hover: color-mix(in srgb, var(--danger) 94%, var(--ink));
+  --glass-blur: blur(18px) saturate(140%);
+  --glass-shadow:
+    0 4px 16px rgba(24, 24, 24, 0.08),
+    0 1px 3px rgba(24, 24, 24, 0.05);
+  --glass-shadow-hover:
+    0 6px 22px rgba(24, 24, 24, 0.12),
+    0 2px 5px rgba(24, 24, 24, 0.06);
+  --glass-meniscus-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.88) 0%,
+    rgba(255, 255, 255, 0.34) 24%,
+    rgba(255, 255, 255, 0.06) 46%,
+    transparent 62%
+  );
+  --glass-meniscus-sheen: radial-gradient(
+    110% 90% at 12% 8%,
+    rgba(255, 255, 255, 0.32) 0%,
+    transparent 58%
+  );
+  --glass-primary-meniscus: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.56) 0%,
+    rgba(255, 255, 255, 0.16) 28%,
+    transparent 56%
+  );
 
-  /* Radii */
-  --radius-chip: 3px;
-  --radius-inner: 4px;
-  --radius-control: 5px;
-  --radius-tile: 6px;
-  --radius-overlay: 8px;
+  /* ── Overlays, Popovers & Scroll Edge Blur ── */
+  --scrim: rgba(24, 24, 24, 0.34);
+  --popover-shadow:
+    0 12px 32px rgba(24, 24, 24, 0.12),
+    0 2px 6px rgba(24, 24, 24, 0.06);
+  --dialog-shadow:
+    0 24px 64px rgba(24, 24, 24, 0.18),
+    0 4px 14px rgba(24, 24, 24, 0.08);
+  --edge-shade: rgba(244, 243, 239, 0.92);
+  --edge-shade-mid: rgba(244, 243, 239, 0.42);
+  --archive-plane-a-opacity: 0.42;
+  --archive-plane-b-opacity: 0.28;
 
-  /* Metrics */
-  --tile-gap: clamp(.5rem, 1.2vw, .75rem);
-  --container: 72rem;
-  --control-height: 42px;
+  /* ── Geometry & Layout ── */
+  --radius-panel: 4px;
+  --radius-cover: 3px;
+  --radius-avatar: 6px;
+  --radius-pill: 999px;
 
-  /* Type */
-  --font-sans: "Albert Sans", "Noto Sans TC", "PingFang TC", "Microsoft JhengHei",
-    "Noto Sans CJK TC", system-ui, sans-serif;
-  --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, "Liberation Mono",
-    monospace;
+  --titlebar-h: 36px;
+  --sidebar-w: 244px;
+  --dock-h: 54px;
+  --page-max: 1180px;
+
+  /* ── Typography ── */
+  --font-sans: "Inter", "Noto Sans TC", "PingFang TC", -apple-system,
+    BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+  --font-mono: "JetBrains Mono", "SFMono-Regular", ui-monospace, Menlo,
+    Consolas, monospace;
+
+  /* ── Motion ── */
+  --ease-out: cubic-bezier(0.22, 1, 0.36, 1);
+  --t-fast: 140ms;
+  --t-med: 220ms;
 }
 
-/* ---------------------------------------------------------------- Reset -- */
+/* ==========================================================================
+   Dark Ink Theme ([data-theme="dark"])
+   ========================================================================== */
+:root[data-theme="dark"] {
+  color-scheme: dark;
 
+  --page-start: #191919;
+  --page-end: #212121;
+  --bg: #191919;
+  --surface: #242424;
+  --surface-raised: #2d2d2d;
+  --surface-hover: #333333;
+  --surface-active: #3a3a3a;
+  --milk: #f6f6f6;
+  --field-bg: #1e1e1e;
+  --field-bg-hover: #282828;
+
+  --ink: #f2f2f2;
+  --ink-2: #c4c4c4;
+  --ink-3: #969696;
+  --ink-inverse: #181818;
+
+  --hairline: rgba(242, 242, 242, 0.12);
+  --hairline-strong: rgba(242, 242, 242, 0.22);
+  --hairline-subtle: rgba(242, 242, 242, 0.06);
+
+  --warn: #e0a546;
+  --ok: #5bc28c;
+
+  --glass-fill: rgba(44, 44, 44, 0.66);
+  --glass-fill-hover: rgba(56, 56, 56, 0.78);
+  --glass-fill-active: rgba(64, 64, 64, 0.86);
+  --glass-fill-primary: color-mix(in srgb, var(--primary) 88%, #191919);
+  --glass-fill-primary-hover: color-mix(in srgb, var(--accent) 92%, #191919);
+  --glass-fill-danger: color-mix(in srgb, var(--danger) 86%, #191919);
+  --glass-fill-danger-hover: color-mix(in srgb, var(--danger) 95%, #ffffff);
+  --glass-shadow:
+    0 6px 20px rgba(0, 0, 0, 0.36),
+    0 1px 4px rgba(0, 0, 0, 0.24);
+  --glass-shadow-hover:
+    0 8px 26px rgba(0, 0, 0, 0.44),
+    0 2px 6px rgba(0, 0, 0, 0.28);
+  --glass-meniscus-rim: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.30) 0%,
+    rgba(255, 255, 255, 0.10) 26%,
+    rgba(255, 255, 255, 0.02) 48%,
+    transparent 64%
+  );
+  --glass-meniscus-sheen: radial-gradient(
+    110% 90% at 12% 8%,
+    rgba(255, 255, 255, 0.11) 0%,
+    transparent 58%
+  );
+  --glass-primary-meniscus: linear-gradient(
+    135deg,
+    rgba(255, 255, 255, 0.38) 0%,
+    rgba(255, 255, 255, 0.10) 28%,
+    transparent 56%
+  );
+
+  --scrim: rgba(0, 0, 0, 0.62);
+  --popover-shadow:
+    0 14px 36px rgba(0, 0, 0, 0.46),
+    0 2px 8px rgba(0, 0, 0, 0.30);
+  --dialog-shadow:
+    0 28px 72px rgba(0, 0, 0, 0.56),
+    0 6px 18px rgba(0, 0, 0, 0.36);
+  --edge-shade: rgba(25, 25, 25, 0.92);
+  --edge-shade-mid: rgba(25, 25, 25, 0.45);
+  --archive-plane-a-opacity: 0.022;
+  --archive-plane-b-opacity: 0.014;
+}
+
+/* ==========================================================================
+   Base Reset & Accessibility Primitives
+   ========================================================================== */
 *,
 *::before,
 *::after {
@@ -81,28 +209,22 @@
 }
 
 html {
-  -webkit-text-size-adjust: 100%;
-  text-size-adjust: 100%;
-  scroll-behavior: smooth;
-  scrollbar-color: rgba(247, 241, 246, .22) transparent;
-  caret-color: var(--primary);
-  accent-color: var(--primary);
-}
-
-body {
-  min-height: 100vh;
-  margin: 0;
-  background: var(--canvas);
-  color: var(--foreground);
   font-family: var(--font-sans);
-  font-size: 1rem;
-  font-weight: 400;
-  line-height: 1.65;
-  font-variant-numeric: tabular-nums;
-  font-feature-settings: "tnum" 1;
+  font-size: 15px;
+  line-height: 1.5;
+  color: var(--ink);
+  background-color: var(--bg);
   -webkit-font-smoothing: antialiased;
   -moz-osx-font-smoothing: grayscale;
   text-rendering: optimizeLegibility;
+}
+
+body {
+  margin: 0;
+  min-height: 100vh;
+  color: var(--ink);
+  background: linear-gradient(180deg, var(--page-start) 0%, var(--page-end) 100%);
+  overflow-x: clip;
 }
 
 h1,
@@ -110,13 +232,7 @@ h2,
 h3,
 h4,
 h5,
-h6 {
-  margin: 0;
-  font-size: inherit;
-  font-weight: inherit;
-  line-height: inherit;
-}
-
+h6,
 p,
 figure,
 blockquote,
@@ -125,23 +241,9 @@ dd {
   margin: 0;
 }
 
-ul,
-ol {
-  margin: 0;
-  padding: 0;
-  list-style: none;
-}
-
-img,
-picture,
-video,
-canvas {
-  display: block;
-  max-width: 100%;
-}
-
-svg {
-  max-width: 100%;
+a {
+  color: inherit;
+  text-decoration: none;
 }
 
 button,
@@ -153,43 +255,35 @@ textarea {
 }
 
 button {
-  appearance: none;
-  padding: 0;
-  border: 0;
   background: none;
+  border: 0;
+  padding: 0;
   cursor: pointer;
 }
 
-button:disabled {
+button:disabled,
+input:disabled {
   cursor: not-allowed;
 }
 
-a {
-  color: inherit;
-  text-decoration-thickness: from-font;
-  text-underline-offset: .2em;
+code,
+kbd,
+pre {
+  font-family: var(--font-mono);
 }
 
-table {
-  border-collapse: collapse;
-  border-spacing: 0;
+code {
+  font-size: 0.86em;
+  padding: 0.12em 0.36em;
+  border-radius: var(--radius-cover);
+  background: var(--field-bg);
+  border: 1px solid var(--hairline);
 }
 
-hr {
-  margin: 0;
-  border: 0;
-  border-top: 1px solid var(--hairline);
-}
-
-[hidden] {
-  display: none !important;
-}
-
-/* ------------------------------------------------------ Selection / focus -- */
-
-::selection {
-  background: color-mix(in srgb, var(--primary) 45%, transparent);
-  color: var(--foreground);
+img,
+svg {
+  display: block;
+  max-width: 100%;
 }
 
 :focus-visible {
@@ -197,56 +291,53 @@ hr {
   outline-offset: 2px;
 }
 
-button:focus-visible,
-[role="button"]:focus-visible {
-  box-shadow: 0 0 0 4px var(--primary-ring);
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
 }
 
-/* ------------------------------------------------------------ Scrollbar -- */
-
-::-webkit-scrollbar {
-  width: 10px;
-  height: 10px;
+.skip-link {
+  position: fixed;
+  top: -100px;
+  left: 16px;
+  z-index: 900;
+  padding: 8px 14px;
+  border-radius: var(--radius-pill);
+  background: var(--ink);
+  color: var(--ink-inverse);
+  font-size: 0.85rem;
+  font-weight: 600;
+  transition: top var(--t-fast) var(--ease-out);
 }
 
-::-webkit-scrollbar-track {
-  background: transparent;
+.skip-link:focus {
+  top: 12px;
 }
 
-::-webkit-scrollbar-thumb {
-  border: 2px solid transparent;
-  border-radius: 999px;
-  background: rgba(247, 241, 246, .18);
-  background-clip: padding-box;
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
 }
 
-::-webkit-scrollbar-thumb:hover {
-  background: rgba(247, 241, 246, .3);
-  background-clip: padding-box;
+.spin {
+  animation: spin 0.9s linear infinite;
 }
-
-::-webkit-scrollbar-corner {
-  background: transparent;
-}
-
-/* ------------------------------------------------------ Reduced motion -- */
 
 @media (prefers-reduced-motion: reduce) {
-  html {
-    scroll-behavior: auto;
-  }
-
   *,
   *::before,
   *::after {
-    scroll-behavior: auto !important;
-    animation-duration: .01ms !important;
+    animation-duration: 0.01ms !important;
     animation-iteration-count: 1 !important;
-    transition-duration: .01ms !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
   }
-}
-
-::selection {
-  background: color-mix(in srgb, var(--primary) 26%, transparent);
-  color: var(--foreground);
 }
