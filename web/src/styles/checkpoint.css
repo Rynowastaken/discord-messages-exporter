@@ -1164,6 +1164,7 @@
   border: 1px solid var(--hairline);
   border-radius: var(--radius-tile);
   background: var(--glass-bg, rgba(255, 255, 255, 0.02));
+  container-type: inline-size;
 }
 
 .cp-relation-head {
@@ -1197,9 +1198,13 @@
 
 .cp-relation-layout {
   display: grid;
-  grid-template-columns: minmax(0, 1.45fr) minmax(210px, 0.9fr);
+  grid-template-columns: minmax(0, 1.55fr) minmax(220px, 0.85fr);
   gap: 16px;
   align-items: center;
+}
+
+.cp-relation-layout > * {
+  min-width: 0;
 }
 
 .cp-relation-svg {
@@ -1269,7 +1274,7 @@
 
 .cp-relation-label {
   fill: var(--muted);
-  font-size: 10.5px;
+  font-size: 11.5px;
   font-weight: 500;
   pointer-events: none;
 }
@@ -1340,6 +1345,12 @@
   flex-shrink: 0;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
+}
+
+@container (max-width: 620px) {
+  .cp-relation-layout {
+    grid-template-columns: 1fr;
+  }
 }
 
 @media (max-width: 760px) {

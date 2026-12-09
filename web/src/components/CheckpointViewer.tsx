@@ -1660,7 +1660,9 @@ export default function CheckpointViewer({
             <article
               key={title}
               className={`cp-grid-card${
-                idx === SLIDE_COUNT - 1 ? " cp-grid-card--wide" : ""
+                idx === 2 || idx === 3 || idx === SLIDE_COUNT - 1
+                  ? " cp-grid-card--wide"
+                  : ""
               }`}
             >
               <div className="cp-grid-card-num">
