@@ -5,6 +5,7 @@ interface MessageMarkdownProps {
   content: string;
   className?: string;
   mentions?: MentionUser[];
+  inline?: boolean;
 }
 
 export interface MentionUser {
@@ -328,7 +329,7 @@ function renderInline(
         if (emoji) {
           push(
             <CustomEmoji
-              key={`${prefix}-emoji-${index}`}
+              key={`${prefix}-emoji-${index}-${emoji[3]}`}
               name={emoji[2]}
               id={emoji[3]}
               animated={Boolean(emoji[1])}
@@ -525,21 +526,24 @@ function MessageMarkdown({
   content,
   className = "",
   mentions = [],
+  inline = false,
 }: MessageMarkdownProps) {
-  const blocks = useMemo(() => {
+  const rendered = useMemo(() => {
     if (!content.trim()) return null;
     const mentionMap = new Map(
       mentions.map((mention) => [mention.id, mention])
     );
-    return renderBlocks(content, mentionMap);
-  }, [content, mentions]);
+    return inline
+      ? renderInline(content, "inline", mentionMap)
+      : renderBlocks(content, mentionMap);
+  }, [content, mentions, inline]);
 
-  if (!blocks) return null;
-  return (
-    <div className={`message-markdown${className ? ` ${className}` : ""}`}>
-      {blocks}
-    </div>
-  );
+  if (!rendered) return null;
+  const classes = `message-markdown${className ? ` ${className}` : ""}`;
+  if (inline) {
+    return <span className={classes}>{rendered}</span>;
+  }
+  return <div className={classes}>{rendered}</div>;
 }
 
 export default memo(MessageMarkdown);

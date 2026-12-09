@@ -59,8 +59,258 @@ const MONTH_NAMES = [
   "Dec",
 ] as const;
 
+const WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"] as const;
+const SNOWFLAKE_RE = /^\d{16,20}$/;
+
+export interface CheckpointCardTile {
+  label: string;
+  value: string;
+  sub: string;
+}
+
+export interface CheckpointCardHighlight extends CheckpointCardTile {
+  showAvatar?: boolean;
+  avatarName?: string;
+}
+
+export interface CheckpointCardMetrics {
+  kpis: [
+    CheckpointCardTile,
+    CheckpointCardTile,
+    CheckpointCardTile,
+    CheckpointCardTile,
+  ];
+  leftHighlight: CheckpointCardTile;
+  rightHighlight: CheckpointCardHighlight;
+}
+
 function pct(ratio: number): string {
   return `${Math.round(Math.max(0, ratio) * 100)}%`;
+}
+
+function formatDailyRate(rate: number): string {
+  if (rate >= 100) return `${compact(Math.round(rate))}/day`;
+  return `${rate.toFixed(1)}/day`;
+}
+
+function formatChannelName(name: string): string {
+  if (SNOWFLAKE_RE.test(name)) {
+    return `#ch-…${name.slice(-4)}`;
+  }
+  return `#${name}`;
+}
+
+function pickSignatureTrait(checkpoint: CheckpointData): CheckpointCardTile {
+  const { stats, code_rate } = checkpoint;
+  const candidates: Array<{ score: number; tile: CheckpointCardTile }> = [
+    {
+      score: stats.reply_rate,
+      tile: {
+        label: "SIGNATURE TRAIT",
+        value: `${pct(stats.reply_rate)} replies`,
+        sub: `${fmt(stats.median_length)} chars median`,
+      },
+    },
+    {
+      score: stats.attachment_rate * 1.15,
+      tile: {
+        label: "SIGNATURE TRAIT",
+        value: `${pct(stats.attachment_rate)} media`,
+        sub: `${pct(stats.reply_rate)} replies · ${fmt(stats.median_length)}ch med`,
+      },
+    },
+    {
+      score: stats.link_rate * 1.2,
+      tile: {
+        label: "SIGNATURE TRAIT",
+        value: `${pct(stats.link_rate)} links`,
+        sub: stats.top_domains[0]
+          ? `top site: ${stats.top_domains[0].domain}`
+          : `${fmt(stats.median_length)} chars median`,
+      },
+    },
+    {
+      score: code_rate * 2.5,
+      tile: {
+        label: "SIGNATURE TRAIT",
+        value: `${pct(code_rate)} code`,
+        sub: `${fmt(stats.median_length)} chars median`,
+      },
+    },
+    {
+      score: stats.edit_rate * 1.4,
+      tile: {
+        label: "SIGNATURE TRAIT",
+        value: `${pct(stats.edit_rate)} edited`,
+        sub: "perfectionist energy",
+      },
+    },
+  ];
+  candidates.sort((a, b) => b.score - a.score);
+  return (
+    candidates[0]?.tile ?? {
+      label: "CHAT STYLE",
+      value: `${fmt(stats.median_length)} chars`,
+      sub: `${pct(stats.reply_rate)} replies · ${pct(stats.attachment_rate)} media`,
+    }
+  );
+}
+
+/**
+ * Single source of truth for Summary Card tiles across DOM preview,
+ * Canvas PNG export, and Markdown clipboard copy.
+ */
+export function buildCheckpointCardMetrics(
+  checkpoint: CheckpointData
+): CheckpointCardMetrics {
+  const { stats, focus_author, top_authors_rich, top_sidekick, highlights } =
+    checkpoint;
+  const isAuthorScope = Boolean(focus_author);
+  const topWord = stats.top_words[0] ?? null;
+  const longest = highlights.longest;
+
+  const unbrokenStreak =
+    stats.active_days > 1 && stats.longest_streak_days === stats.active_days;
+  const tile1: CheckpointCardTile =
+    isAuthorScope && (focus_author?.rank || checkpoint.author_share !== null)
+      ? {
+          label: "SERVER RANK",
+          value: focus_author?.rank
+            ? `#${fmt(focus_author.rank)}`
+            : pct(checkpoint.author_share ?? 0),
+          sub:
+            checkpoint.author_share !== null
+              ? `${pct(checkpoint.author_share)} of all messages`
+              : `${formatDailyRate(stats.messages_per_active_day)} active pace`,
+        }
+      : {
+          label: "DAILY PULSE",
+          value: formatDailyRate(stats.messages_per_active_day),
+          sub: unbrokenStreak
+            ? `unbroken ${fmt(stats.active_days)}d streak`
+            : `${fmt(stats.active_days)} active days · ${fmt(
+                stats.longest_streak_days
+              )}d streak`,
+        };
+
+  let peakSub = "no dated messages";
+  if (stats.busiest_day) {
+    const dateLabel = shortDate(stats.busiest_day.day);
+    if (isAuthorScope && stats.longest_streak_days > 1) {
+      peakSub = `${dateLabel} · ${fmt(stats.longest_streak_days)}d streak`;
+    } else if (
+      stats.messages_per_active_day > 0 &&
+      stats.busiest_day.count >= stats.messages_per_active_day * 1.5
+    ) {
+      const mult = stats.busiest_day.count / stats.messages_per_active_day;
+      peakSub = `${dateLabel} · ${mult.toFixed(1)}× avg`;
+    } else {
+      peakSub = `${dateLabel} · busiest day`;
+    }
+  }
+  const tile2: CheckpointCardTile = {
+    label: "PEAK CHAOS",
+    value: stats.busiest_day ? `${compact(stats.busiest_day.count)} msgs` : "—",
+    sub: peakSub,
+  };
+
+  const tile3: CheckpointCardTile = stats.busiest_hour
+    ? {
+        label: "PRIME TIME",
+        value: `${WEEKDAYS_SHORT[stats.busiest_hour.weekday]} ${String(
+          stats.busiest_hour.hour
+        ).padStart(2, "0")}:00`,
+        sub: `UTC · ${pct(stats.night_share)} ${
+          isAuthorScope ? "after midnight" : "late-night"
+        }`,
+      }
+    : {
+        label: "NIGHT OWL",
+        value: pct(stats.night_share),
+        sub: "posted 00:00–06:00 UTC",
+      };
+
+  const tile4: CheckpointCardTile = topWord
+    ? {
+        label: "CATCHPHRASE",
+        value: `“${topWord.word}”`,
+        sub: `${isAuthorScope ? "used" : "said"} ${compact(topWord.count)} times`,
+      }
+    : longest && longest.length > 0
+      ? {
+          label: "LONGEST RANT",
+          value: `${fmt(longest.length)} chars`,
+          sub: isAuthorScope ? "single message record" : `by ${longest.author_name}`,
+        }
+      : {
+          label: "REACTIONS",
+          value: compact(stats.reactions),
+          sub: "total emojis dropped",
+        };
+
+  const preferredChannel =
+    stats.top_channels.find((ch) => !SNOWFLAKE_RE.test(ch.name)) ??
+    stats.top_channels[0] ??
+    null;
+
+  const leftHighlight: CheckpointCardTile =
+    stats.channels > 1 && preferredChannel
+      ? {
+          label: "HOME TURF",
+          value: formatChannelName(preferredChannel.name),
+          sub: `${compact(preferredChannel.count)} msgs · ${pct(
+            preferredChannel.count / Math.max(1, stats.total)
+          )} of chat`,
+        }
+      : pickSignatureTrait(checkpoint);
+
+  const primaryVoice = focus_author ?? top_authors_rich[0] ?? null;
+  let rightHighlight: CheckpointCardHighlight;
+
+  if (top_sidekick) {
+    rightHighlight = {
+      label:
+        top_sidekick.mode === "sidekick" ? "PARTNER IN CRIME" : "DYNAMIC DUO",
+      value:
+        top_sidekick.mode === "sidekick"
+          ? top_sidekick.partner.display_name
+          : `${top_sidekick.primary.display_name} ⇄ ${top_sidekick.partner.display_name}`,
+      sub: `${fmt(top_sidekick.total)} replies traded`,
+      showAvatar: true,
+      avatarName:
+        top_sidekick.mode === "sidekick"
+          ? top_sidekick.partner.display_name
+          : top_sidekick.primary.display_name,
+    };
+  } else if (!isAuthorScope && primaryVoice) {
+    rightHighlight = {
+      label: "MAIN CHARACTER",
+      value: primaryVoice.display_name,
+      sub: `${compact(primaryVoice.count)} msgs · ${pct(primaryVoice.share)}`,
+      showAvatar: true,
+      avatarName: primaryVoice.display_name,
+    };
+  } else if (longest && longest.length > 0) {
+    rightHighlight = {
+      label: "LONGEST RANT",
+      value: `${fmt(longest.length)} chars`,
+      sub: "longest single message",
+      showAvatar: false,
+    };
+  } else {
+    rightHighlight = {
+      label: "CHAT STYLE",
+      value: `${fmt(stats.median_length)} chars`,
+      sub: `${pct(stats.reply_rate)} replies · ${pct(stats.edit_rate)} edited`,
+      showAvatar: false,
+    };
+  }
+
+  return {
+    kpis: [tile1, tile2, tile3, tile4],
+    leftHighlight,
+    rightHighlight,
+  };
 }
 
 /**
@@ -486,41 +736,13 @@ export async function renderCheckpointCardPng(
   ctx.textAlign = "left";
 
   // 5. 2x2 Key stats grid
+  const cardMetrics = buildCheckpointCardMetrics(checkpoint);
   y += badgeH + 28;
   const gap = 18;
   const tileW = (innerW - gap) / 2;
   const tileH = 122;
 
-  const kpis: Array<{ label: string; value: string; sub: string }> = [
-    {
-      label: "ACTIVE DAYS",
-      value: fmt(stats.active_days),
-      sub: `${stats.messages_per_active_day.toFixed(1)} msg / active day`,
-    },
-    {
-      label: "LONGEST STREAK",
-      value: `${fmt(stats.longest_streak_days)} ${
-        stats.longest_streak_days === 1 ? "day" : "days"
-      }`,
-      sub: "consecutive active days",
-    },
-    {
-      label: "BUSIEST DAY",
-      value: stats.busiest_day ? shortDate(stats.busiest_day.day) : "—",
-      sub: stats.busiest_day
-        ? `${fmt(stats.busiest_day.count)} ${
-            stats.busiest_day.count === 1 ? "message" : "messages"
-          }`
-        : "no dated messages",
-    },
-    {
-      label: "NIGHT OWL SHARE",
-      value: pct(stats.night_share),
-      sub: "posted 00:00–06:00 UTC",
-    },
-  ];
-
-  kpis.forEach((kpi, index) => {
+  cardMetrics.kpis.forEach((kpi, index) => {
     const col = index % 2;
     const row = Math.floor(index / 2);
     const tx = innerX + col * (tileW + gap);
@@ -546,10 +768,10 @@ export async function renderCheckpointCardPng(
     ctx.fillText(truncateText(ctx, kpi.sub, tileW - 44), tx + 22, ty + 104);
   });
 
-  // 6. Highlights strip: Top channel + Top voice/sidekick + Top emojis
+  // 6. Highlights strip: Home Turf / Trait + Duo / Main Character + Signature Reactions
   y += tileH * 2 + gap + 24;
   const highlightH = 128;
-  const topChannel = stats.top_channels[0];
+  const { leftHighlight, rightHighlight } = cardMetrics;
 
   drawRoundedRect(ctx, innerX, y, tileW, highlightH, 8);
   ctx.fillStyle = COLORS.tile;
@@ -558,45 +780,25 @@ export async function renderCheckpointCardPng(
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  if (stats.channels > 1 && topChannel) {
-    ctx.font = `600 15px ${FONT_STACK}`;
-    ctx.fillStyle = COLORS.sky;
-    ctx.fillText("TOP CHANNEL", innerX + 22, y + 32);
+  ctx.font = `600 15px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.sky;
+  ctx.fillText(leftHighlight.label, innerX + 22, y + 32);
 
-    ctx.font = `400 30px ${FONT_STACK}`;
-    ctx.fillStyle = COLORS.foreground;
-    ctx.fillText(
-      truncateText(ctx, `#${topChannel.name}`, tileW - 44),
-      innerX + 22,
-      y + 74
-    );
+  ctx.font = `400 30px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.foreground;
+  ctx.fillText(
+    truncateText(ctx, leftHighlight.value, tileW - 44),
+    innerX + 22,
+    y + 74
+  );
 
-    ctx.font = `400 18px ${FONT_STACK}`;
-    ctx.fillStyle = COLORS.muted;
-    ctx.fillText(
-      `${fmt(topChannel.count)} messages · ${pct(
-        topChannel.count / Math.max(1, stats.total)
-      )}`,
-      innerX + 22,
-      y + 104
-    );
-  } else {
-    ctx.font = `600 15px ${FONT_STACK}`;
-    ctx.fillStyle = COLORS.sky;
-    ctx.fillText("MEDIAN MESSAGE", innerX + 22, y + 32);
-
-    ctx.font = `300 34px ${FONT_STACK}`;
-    ctx.fillStyle = COLORS.foreground;
-    ctx.fillText(`${fmt(stats.median_length)} chars`, innerX + 22, y + 76);
-
-    ctx.font = `400 18px ${FONT_STACK}`;
-    ctx.fillStyle = COLORS.muted;
-    ctx.fillText(
-      `${pct(stats.reply_rate)} replies · ${pct(stats.attachment_rate)} media`,
-      innerX + 22,
-      y + 104
-    );
-  }
+  ctx.font = `400 18px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.muted;
+  ctx.fillText(
+    truncateText(ctx, leftHighlight.sub, tileW - 44),
+    innerX + 22,
+    y + 104
+  );
 
   const rightTileX = innerX + tileW + gap;
   drawRoundedRect(ctx, rightTileX, y, tileW, highlightH, 8);
@@ -606,46 +808,37 @@ export async function renderCheckpointCardPng(
   ctx.lineWidth = 1;
   ctx.stroke();
 
-  const voiceKicker = top_sidekick
-    ? top_sidekick.mode === "sidekick"
-      ? "TOP SIDEKICK"
-      : "DYNAMIC DUO"
-    : "TOP VOICE";
-  const voiceHeadline = top_sidekick
-    ? top_sidekick.mode === "sidekick"
-      ? top_sidekick.partner.display_name
-      : `${top_sidekick.primary.display_name} ⇄ ${top_sidekick.partner.display_name}`
-    : primaryVoice?.display_name ?? "—";
-  const voiceSub = top_sidekick
-    ? `${fmt(top_sidekick.total)} replies exchanged`
-    : primaryVoice
-      ? `${fmt(primaryVoice.count)} messages · ${pct(primaryVoice.share)}`
-      : "no authors recorded";
-  const voiceAvatarName = top_sidekick
-    ? top_sidekick.mode === "sidekick"
-      ? top_sidekick.partner.display_name
-      : top_sidekick.primary.display_name
-    : primaryVoice?.display_name ?? "?";
-
   ctx.font = `600 15px ${FONT_STACK}`;
   ctx.fillStyle = COLORS.pink;
-  ctx.fillText(voiceKicker, rightTileX + 22, y + 32);
+  ctx.fillText(rightHighlight.label, rightTileX + 22, y + 32);
 
-  drawAvatar(ctx, voiceImg, voiceAvatarName, rightTileX + 22, y + 48, 56);
+  const hasRightAvatar = Boolean(rightHighlight.showAvatar);
+  if (hasRightAvatar) {
+    drawAvatar(
+      ctx,
+      voiceImg,
+      rightHighlight.avatarName ?? "?",
+      rightTileX + 22,
+      y + 48,
+      56
+    );
+  }
+  const rightTextX = hasRightAvatar ? rightTileX + 92 : rightTileX + 22;
+  const rightTextMaxW = hasRightAvatar ? tileW - 112 : tileW - 44;
 
   ctx.font = `400 26px ${FONT_STACK}`;
   ctx.fillStyle = COLORS.foreground;
   ctx.fillText(
-    truncateText(ctx, voiceHeadline, tileW - 112),
-    rightTileX + 92,
+    truncateText(ctx, rightHighlight.value, rightTextMaxW),
+    rightTextX,
     y + 74
   );
 
   ctx.font = `400 17px ${FONT_STACK}`;
   ctx.fillStyle = COLORS.muted;
   ctx.fillText(
-    truncateText(ctx, voiceSub, tileW - 112),
-    rightTileX + 92,
+    truncateText(ctx, rightHighlight.sub, rightTextMaxW),
+    rightTextX,
     y + 102
   );
 
@@ -661,7 +854,7 @@ export async function renderCheckpointCardPng(
 
   ctx.font = `600 15px ${FONT_STACK}`;
   ctx.fillStyle = COLORS.faint;
-  ctx.fillText("TOP REACTIONS", innerX + 22, y + 42);
+  ctx.fillText("SIGNATURE REACTIONS", innerX + 22, y + 42);
 
   if (topEmojis.length > 0) {
     let ex = innerX + 188;
@@ -748,55 +941,33 @@ export function formatCheckpointSummaryText(
   input: CheckpointCardInput
 ): string {
   const { item, checkpoint, yearLabel, archetype } = input;
-  const { stats, focus_author, top_authors_rich, top_sidekick } = checkpoint;
+  const { stats, focus_author } = checkpoint;
+  const { kpis, leftHighlight, rightHighlight } =
+    buildCheckpointCardMetrics(checkpoint);
   const title = focus_author
     ? `${focus_author.display_name} in ${item.name}`
     : item.name;
+  const formatTile = (t: CheckpointCardTile) => {
+    const label = t.label.charAt(0) + t.label.slice(1).toLowerCase();
+    return `• **${label}:** ${t.value} (${t.sub})`;
+  };
+
   const lines: string[] = [
     `**Discord Checkpoint · ${yearLabel}** — ${title}`,
-    `• **Messages:** ${fmt(stats.total)} across ${fmt(stats.active_days)} active ${
-      stats.active_days === 1 ? "day" : "days"
-    } (${stats.messages_per_active_day.toFixed(1)}/day)`,
-    `• **Longest streak:** ${fmt(stats.longest_streak_days)} ${
-      stats.longest_streak_days === 1 ? "day" : "days"
-    }`,
+    `• **Messages:** ${fmt(stats.total)}`,
+    `• **Archetype:** ${archetype.title} — ${archetype.evidence}`,
+    ...kpis.map(formatTile),
+    formatTile(leftHighlight),
+    formatTile(rightHighlight),
   ];
 
-  if (stats.busiest_day) {
-    lines.push(
-      `• **Busiest day:** ${shortDate(stats.busiest_day.day)} (${fmt(
-        stats.busiest_day.count
-      )} messages)`
-    );
-  }
-  if (stats.channels > 1 && stats.top_channels[0]) {
-    lines.push(
-      `• **Top channel:** #${stats.top_channels[0].name} (${fmt(
-        stats.top_channels[0].count
-      )})`
-    );
-  }
-  if (top_sidekick) {
-    const label =
-      top_sidekick.mode === "sidekick"
-        ? `Sidekick: ${top_sidekick.partner.display_name}`
-        : `Dynamic duo: ${top_sidekick.primary.display_name} ⇄ ${top_sidekick.partner.display_name}`;
-    lines.push(`• **${label}** (${fmt(top_sidekick.total)} replies)`);
-  } else if (top_authors_rich[0]) {
-    lines.push(
-      `• **Top voice:** ${top_authors_rich[0].display_name} (${fmt(
-        top_authors_rich[0].count
-      )})`
-    );
-  }
   if (stats.top_reactions.length > 0) {
     const emojis = stats.top_reactions
       .slice(0, 3)
       .map((r) => `${r.emoji_id ? `:${r.emoji}:` : r.emoji} ${compact(r.count)}`)
       .join(" · ");
-    lines.push(`• **Top reactions:** ${emojis}`);
+    lines.push(`• **Signature reactions:** ${emojis}`);
   }
-  lines.push(`• **Archetype:** ${archetype.title} — ${archetype.evidence}`);
 
   return lines.join("\n");
 }

@@ -892,6 +892,85 @@ export async function reindexExport(
   return ensureIndexed(id);
 }
 
+/** Return distinct channel IDs whose indexed name is missing or equals the raw ID. */
+export function getUnresolvedChannelIds(id: string): string[] {
+  const record = records.get(id);
+  if (!record || record.status !== "ready") return [];
+  const db = openIndex(record.indexPath);
+  const rows = db
+    .prepare(
+      `SELECT DISTINCT channel_id AS id
+       FROM messages
+       WHERE COALESCE(channel_id, '') <> ''
+         AND (COALESCE(channel_name, '') = '' OR channel_name = channel_id)`
+    )
+    .all() as Array<{ id?: string }>;
+  return rows.map((row) => sqlValue(row.id)).filter(Boolean);
+}
+
+/**
+ * Backfill resolved channel names directly into an already-indexed SQLite DB
+ * and persist them in meta.metadata without rebuilding FTS5.
+ */
+export function applyChannelNames(
+  id: string,
+  names: ReadonlyMap<string, string> | Record<string, string>
+): number {
+  const record = records.get(id);
+  if (!record || record.status !== "ready") return 0;
+  const entries = (
+    names instanceof Map ? [...names.entries()] : Object.entries(names)
+  )
+    .map(([channelId, rawName]) => [channelId.trim(), rawName.trim()] as const)
+    .filter(([channelId, name]) => channelId && name && name !== channelId);
+  if (!entries.length) return 0;
+
+  evictExportCaches(id);
+  const db = new DatabaseSync(record.indexPath);
+  let updated = 0;
+  try {
+    db.exec("BEGIN");
+    const updateMessage = db.prepare(
+      "UPDATE messages SET channel_name = ? WHERE channel_id = ? AND channel_name <> ?"
+    );
+    for (const [channelId, name] of entries) {
+      const res = updateMessage.run(name, channelId, name);
+      updated += Number(res.changes ?? 0);
+    }
+
+    const metaRow = db
+      .prepare("SELECT value FROM meta WHERE key = 'metadata'")
+      .get() as { value?: string } | undefined;
+    const metadata: ExportMetadata = metaRow?.value
+      ? (JSON.parse(metaRow.value) as ExportMetadata)
+      : { ...(record.metadata ?? {}) };
+    const byId = new Map<string, { id?: string; name?: string; status?: string }>();
+    for (const ch of metadata.channels ?? []) {
+      if (ch.id) byId.set(String(ch.id), { ...ch });
+    }
+    for (const [channelId, name] of entries) {
+      const existing = byId.get(channelId);
+      byId.set(channelId, existing ? { ...existing, name } : { id: channelId, name });
+    }
+    metadata.channels = [...byId.values()];
+    db.prepare("INSERT OR REPLACE INTO meta (key, value) VALUES ('metadata', ?)").run(
+      JSON.stringify(metadata)
+    );
+    db.exec("COMMIT");
+    record.metadata = metadata;
+  } catch (err) {
+    try {
+      db.exec("ROLLBACK");
+    } catch {
+      // No active transaction.
+    }
+    throw err;
+  } finally {
+    db.close();
+  }
+  return updated;
+}
+
 export interface ImportTarget {
   id: string;
   directory: string;
@@ -1043,8 +1122,28 @@ function normalizeMessage(
   const author = (message.author ?? {}) as Record<string, unknown>;
   const channelId =
     sqlValue(message.channel_id) || sqlValue(metadata?.channel?.id);
+  const inlineChannel =
+    message.channel && typeof message.channel === "object"
+      ? (message.channel as Record<string, unknown>)
+      : null;
+  const inlineChannelName =
+    sqlValue(message.channel_name).trim() ||
+    sqlValue(inlineChannel?.name).trim();
+  if (channelId && inlineChannelName && !channelNames.has(channelId)) {
+    channelNames.set(channelId, inlineChannelName);
+  }
+  const thread =
+    message.thread && typeof message.thread === "object"
+      ? (message.thread as Record<string, unknown>)
+      : null;
+  const threadId = sqlValue(thread?.id).trim();
+  const threadName = sqlValue(thread?.name).trim();
+  if (threadId && threadName && !channelNames.has(threadId)) {
+    channelNames.set(threadId, threadName);
+  }
   const channelName =
     channelNames.get(channelId) ||
+    inlineChannelName ||
     (metadata?.channel?.id === channelId
       ? metadata.channel?.name ?? ""
       : "") ||
@@ -1274,13 +1373,15 @@ export async function buildIndex(
         const info = value as ExportMetadata;
         metadata = info;
         for (const channel of info.channels ?? []) {
-          if (channel.id) {
-            channelNames.set(String(channel.id), channel.name ?? "");
+          const name = channel.name?.trim();
+          if (channel.id && name) {
+            channelNames.set(String(channel.id), name);
           }
         }
         const soleChannel = info.channel;
-        if (soleChannel?.id) {
-          channelNames.set(String(soleChannel.id), soleChannel.name ?? "");
+        const soleName = soleChannel?.name?.trim();
+        if (soleChannel?.id && soleName) {
+          channelNames.set(String(soleChannel.id), soleName);
         }
       },
       onMessage: (message, index) => {

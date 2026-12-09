@@ -47,6 +47,7 @@ import {
   writeStoredToken,
 } from "./token-store.js";
 import {
+  applyChannelNames,
   closeExportCaches,
   CONTENT_KINDS,
   discardImport,
@@ -56,6 +57,7 @@ import {
   getExportDirectory,
   getExportKind,
   getExportSourcePath,
+  getUnresolvedChannelIds,
   hideJobExport,
   listExports,
   prepareImport,
@@ -2531,7 +2533,49 @@ async function handleExports(
     return true;
   }
 
+const CHANNEL_RESOLVE_ATTEMPTED = new Set<string>();
+
+async function maybeResolveChannelNames(
+  id: string,
+  summary: ReturnType<typeof getExport>
+): Promise<void> {
+  if (!summary || summary.status !== "ready") return;
+  if (CHANNEL_RESOLVE_ATTEMPTED.has(id)) return;
+  const token = serverToken();
+  if (!token) return;
+  const missing = getUnresolvedChannelIds(id);
+  if (!missing.length) {
+    CHANNEL_RESOLVE_ATTEMPTED.add(id);
+    return;
+  }
+  CHANNEL_RESOLVE_ATTEMPTED.add(id);
+  try {
+    const client = new DiscordClient(token, { isBot: serverTokenIsBot() });
+    const resolved = new Map<string, string>();
+    const guildId =
+      typeof summary.metadata?.guild === "object" && summary.metadata.guild
+        ? String((summary.metadata.guild as { id?: unknown }).id ?? "")
+        : "";
+    if (guildId) {
+      const guildChannels = await client.guildChannels(guildId).catch(() => []);
+      for (const ch of guildChannels) {
+        if (ch.id && ch.name) resolved.set(String(ch.id), ch.name);
+      }
+    }
+    for (const cid of missing.filter((c) => !resolved.has(c)).slice(0, 25)) {
+      const ch = await client.channel(cid).catch(() => null);
+      if (ch?.name) resolved.set(cid, ch.name);
+    }
+    if (resolved.size) {
+      applyChannelNames(id, resolved);
+    }
+  } catch {
+    // Non-fatal: keep raw IDs if Discord API is unreachable.
+  }
+}
+
   if (parts.length === 4 && parts[3] === "stats") {
+    await maybeResolveChannelNames(id, current);
     const stats = queryStats(id, filters);
     if (!stats) {
       apiError(res, "export index is not ready", 409);
@@ -2542,6 +2586,7 @@ async function handleExports(
   }
 
   if (parts.length === 4 && parts[3] === "checkpoint") {
+    await maybeResolveChannelNames(id, current);
     const rawYear = (url.searchParams.get("year") ?? "").trim();
     let year: number | undefined;
     if (rawYear) {

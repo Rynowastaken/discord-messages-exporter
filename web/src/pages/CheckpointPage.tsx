@@ -31,11 +31,13 @@ import {
 } from "lucide-react";
 import Avatar from "../components/Avatar";
 import ExportHeader from "../components/ExportHeader";
+import MessageMarkdown from "../components/MessageMarkdown";
 import SelectMenu from "../components/SelectMenu";
 import { ApiError, api } from "../api";
 import { navigate } from "../hooks/useHashRoute";
 import {
   aggregateSparkline,
+  buildCheckpointCardMetrics,
   evaluateArchetype,
   formatCheckpointSummaryText,
   renderCheckpointCardPng,
@@ -87,10 +89,75 @@ function pct(ratio: number): string {
   return `${Math.round(Math.max(0, ratio) * 100)}%`;
 }
 
+const DISCORD_TOKEN_RE =
+  /<(?:a?:[A-Za-z0-9_~]+:\d+|(?:@!?|@&|#)\d+|t:-?\d+(?::[tTdDfFR])?|https?:\/\/[^\s>]+)>/g;
+
+const TRAILING_PARTIAL_TOKEN_RE =
+  /\s*<(?:a?:[A-Za-z0-9_~]*(?::\d*)?|(?:@!?|@&|#)\d*|t:-?\d*(?::[tTdDfFR]?)?)$/;
+
+function tokenVisualWeight(token: string): number {
+  if (/^<a?:/.test(token)) return 4;
+  if (/^<https?:\/\//i.test(token)) return Math.max(1, token.length - 2);
+  return 10;
+}
+
 function excerpt(text: string, maxLen = 220): string {
-  const cleaned = text.replace(/\s+/g, " ").trim();
-  if (cleaned.length <= maxLen) return cleaned;
-  return `${cleaned.slice(0, maxLen - 1).trimEnd()}…`;
+  let cleaned = text.replace(/\s+/g, " ").trim();
+  if (!cleaned) return "";
+
+  let truncated = false;
+  if (TRAILING_PARTIAL_TOKEN_RE.test(cleaned)) {
+    cleaned = cleaned.replace(TRAILING_PARTIAL_TOKEN_RE, "").trimEnd();
+    truncated = true;
+  }
+
+  let result = "";
+  let used = 0;
+  let lastIndex = 0;
+  DISCORD_TOKEN_RE.lastIndex = 0;
+
+  const appendPlain = (chunk: string): boolean => {
+    if (!chunk) return true;
+    const chars = Array.from(chunk);
+    if (used + chars.length <= maxLen) {
+      result += chunk;
+      used += chars.length;
+      return true;
+    }
+    const remaining = Math.max(0, maxLen - used);
+    if (remaining > 0) {
+      result += chars.slice(0, remaining).join("");
+      used = maxLen;
+    }
+    truncated = true;
+    return false;
+  };
+
+  let match: RegExpExecArray | null;
+  while ((match = DISCORD_TOKEN_RE.exec(cleaned)) !== null) {
+    if (!appendPlain(cleaned.slice(lastIndex, match.index))) {
+      lastIndex = cleaned.length;
+      break;
+    }
+
+    const token = match[0];
+    const weight = tokenVisualWeight(token);
+    if (used + weight > maxLen && result.length > 0) {
+      truncated = true;
+      lastIndex = cleaned.length;
+      break;
+    }
+
+    result += token;
+    used += weight;
+    lastIndex = match.index + token.length;
+  }
+
+  if (lastIndex < cleaned.length) {
+    appendPlain(cleaned.slice(lastIndex));
+  }
+
+  return truncated ? `${result.trimEnd()}…` : result;
 }
 
 function prefersReducedMotion(): boolean {
@@ -1296,9 +1363,15 @@ export default function CheckpointPage({
                       <span>{activeMoment.meta}</span>
                     </div>
                     <p className="cp-moment-quote">
-                      {activeMoment.content.trim()
-                        ? excerpt(activeMoment.content, 220)
-                        : "No text content in this message."}
+                      {activeMoment.content.trim() ? (
+                        <MessageMarkdown
+                          key={highlightTab}
+                          content={excerpt(activeMoment.content, 220)}
+                          inline
+                        />
+                      ) : (
+                        "No text content in this message."
+                      )}
                     </p>
                   </div>
                 ) : (
@@ -1314,8 +1387,7 @@ export default function CheckpointPage({
 
       case 6:
       default: {
-        const topChannel = stats.top_channels[0];
-        const primaryVoice = focus_author ?? top_authors_rich[0] ?? null;
+        const cardMetrics = buildCheckpointCardMetrics(checkpoint);
         const topEmojis = stats.top_reactions.slice(0, 3);
 
         return (
@@ -1348,53 +1420,28 @@ export default function CheckpointPage({
                   <span>{archetype.evidence}</span>
                 </div>
                 <div className="cp-card-stats">
-                  <div>
-                    <span>Active days</span>
-                    <strong>{fmt(stats.active_days)}</strong>
-                  </div>
-                  <div>
-                    <span>Streak</span>
-                    <strong>
-                      {fmt(stats.longest_streak_days)}d
-                    </strong>
-                  </div>
-                  <div>
-                    <span>Busiest day</span>
-                    <strong>
-                      {stats.busiest_day
-                        ? shortDate(stats.busiest_day.day)
-                        : "—"}
-                    </strong>
-                  </div>
-                  <div>
-                    <span>Night owl</span>
-                    <strong>{pct(stats.night_share)}</strong>
-                  </div>
+                  {cardMetrics.kpis.map((kpi) => (
+                    <div key={kpi.label}>
+                      <span>{kpi.label}</span>
+                      <strong>{kpi.value}</strong>
+                      <small className="cp-card-sub">{kpi.sub}</small>
+                    </div>
+                  ))}
                 </div>
                 <div className="cp-card-highlights">
                   <div>
-                    <span>{stats.channels > 1 ? "Top channel" : "Median"}</span>
-                    <strong>
-                      {stats.channels > 1 && topChannel
-                        ? `#${topChannel.name}`
-                        : `${fmt(stats.median_length)} chars`}
-                    </strong>
+                    <span>{cardMetrics.leftHighlight.label}</span>
+                    <strong>{cardMetrics.leftHighlight.value}</strong>
+                    <small className="cp-card-sub">
+                      {cardMetrics.leftHighlight.sub}
+                    </small>
                   </div>
                   <div>
-                    <span>
-                      {top_sidekick
-                        ? top_sidekick.mode === "sidekick"
-                          ? "Sidekick"
-                          : "Dynamic duo"
-                        : "Top voice"}
-                    </span>
-                    <strong>
-                      {top_sidekick
-                        ? top_sidekick.mode === "sidekick"
-                          ? top_sidekick.partner.display_name
-                          : `${top_sidekick.primary.display_name} ⇄ ${top_sidekick.partner.display_name}`
-                        : primaryVoice?.display_name ?? "—"}
-                    </strong>
+                    <span>{cardMetrics.rightHighlight.label}</span>
+                    <strong>{cardMetrics.rightHighlight.value}</strong>
+                    <small className="cp-card-sub">
+                      {cardMetrics.rightHighlight.sub}
+                    </small>
                   </div>
                 </div>
                 {topEmojis.length > 0 ? (

@@ -853,6 +853,18 @@
 }
 
 .cp-card-preview {
+  /* Self-contained Dark Ink specimen: stays legible in Warm Paper light mode
+     and matches the exported dark PNG without WYSIWYG drift. */
+  color-scheme: dark;
+  --cp-card-accent: color-mix(in srgb, var(--primary) 68%, #ffffff);
+  --foreground: #f2f2f2;
+  --muted: #c4c4c4;
+  --faint: #969696;
+  --hairline: rgba(242, 242, 242, 0.12);
+  --glass-edge: rgba(242, 242, 242, 0.16);
+  --primary-soft: color-mix(in srgb, var(--cp-card-accent) 16%, transparent);
+  --primary-ring: color-mix(in srgb, var(--cp-card-accent) 40%, transparent);
+
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -860,9 +872,15 @@
   border: 1px solid var(--glass-edge);
   border-radius: var(--radius-tile);
   background:
-    radial-gradient(circle at 12% 10%, rgba(139, 168, 156, 0.16), transparent 52%),
-    radial-gradient(circle at 90% 18%, rgba(96, 125, 113, 0.14), transparent 48%),
+    radial-gradient(circle at 12% 10%, color-mix(in srgb, var(--cp-card-accent) 18%, transparent), transparent 52%),
+    radial-gradient(circle at 90% 18%, color-mix(in srgb, var(--accent) 16%, transparent), transparent 48%),
     #191919;
+  color: var(--foreground);
+  box-shadow: var(--glass-shadow);
+}
+
+:root[data-theme="dark"] .cp-card-preview {
+  --cp-card-accent: var(--primary);
   box-shadow: none;
 }
 
@@ -882,7 +900,7 @@
 }
 
 .cp-card-kicker {
-  color: var(--primary);
+  color: var(--cp-card-accent);
   font-size: 0.65rem;
   font-weight: 600;
   letter-spacing: 0.08em;
@@ -890,10 +908,10 @@
 
 .cp-card-scope {
   padding: 2px 8px;
-  border: 1px solid rgba(139, 168, 156, 0.38);
+  border: 1px solid var(--primary-ring);
   border-radius: var(--radius-chip);
-  background: rgba(96, 125, 113, 0.22);
-  color: #8ba89c;
+  background: var(--primary-soft);
+  color: var(--cp-card-accent);
   font-size: 0.64rem;
   font-weight: 500;
   max-width: 55%;
@@ -919,7 +937,7 @@
 }
 
 .cp-card-hero strong {
-  color: var(--primary);
+  color: var(--cp-card-accent);
   font-size: 2.15rem;
   font-weight: 300;
   line-height: 1;
@@ -985,6 +1003,16 @@
   text-overflow: ellipsis;
   white-space: nowrap;
   font-variant-numeric: tabular-nums;
+}
+
+.cp-card-sub {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.72rem;
+  color: var(--muted, #b7b7b7);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cp-card-emojis {
