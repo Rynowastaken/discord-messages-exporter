@@ -26,3 +26,16 @@ Add genuinely interesting, story-driven stats computable from the SQLite index (
 - Social graph: RelationMap upgrades (centrality, bridges between clusters, most-mentioned, mention reciprocity), channel migration (where activity moved over time), first-message / oldest-member moments, anniversary highlights ("on this day").
 - Wrapped-style presentation: superlative cards with evidence excerpts, comparisons ("enough messages to fill N novels / typed for X hours"), year-over-year deltas, percentile ranks for focus author ("top 1% night owl").
 Keep existing slides/API backward compatible (additive fields), HTML export + PNG card must include new highlights. Every new stat needs a test with fixture data. No fake/estimated numbers presented as exact.
+
+## Round 2: Checkpoint can do more + detail/facets perf
+Owner: "Could do more I think" after round 1 (superlatives/dynamics/time_records/content_gems/social_extras/extras landed, live on 648k export).
+Push further, still additive + tested + fast (cached checkpoint 2ms, first compute <60s on 648k; keep first compute from regressing badly, prefer index-friendly SQL / precompute at index time if needed and flag it).
+More directions (pick best, brainstorm more of your own, ranked fun-per-cost):
+- Narrative arcs: era detection (activity regimes/changepoints with names), growth story, channel birth/death, author arrivals/departures ("class of 2024"), returning legends after long absence.
+- Records board: all-time leaderboard across categories with holders + dates, records broken this year, closest races (near-ties).
+- Language: slang adoption curve (first use -> spread of a term), inside-joke candidates (rare phrases repeated by many), copypasta detection, question->answer latency, sentiment-ish proxies WITHOUT ML (exclamation/caps/laugh rates over time), bilingual/code-switch rate.
+- Rituals: daily greeting patterns (早安/晚安 first/last of day), birthday/anniversary spikes, weekly ritual hour, streaks per author, "always online" presence proxy.
+- Visual/story presentation: timeline scrubber with annotations, author journey cards, duo card, heatmap calendar year view, shareable single-stat cards, comparison mode (author vs author, year vs year), random memory ("on this day" / random gem button).
+- Focus-author deep dive: percentile ranks across every metric, personal records, signature hours, top partners, vocabulary fingerprint vs server average.
+Also fix: GET /api/exports/:id (detail+facets) was 614ms baseline and 696ms after round 1 on 648k export — profile queryFacets, cache/index it down.
+Output same format: 檔案：path complete blocks + summary + future ideas ranked + 需要實際跑起來確認的地方. Use subagents.
