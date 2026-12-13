@@ -15,3 +15,14 @@ Focus areas to audit and fix where real:
 Constraints: keep export JSON format compatible, keep CLI/TUI/web APIs compatible, tests must pass (npm test), typecheck clean. Prefer small targeted diffs over rewrites; justify each with expected impact. Flag anything needing a format migration separately, do not do it silently.
 Output: complete changed files as 檔案：path blocks + a summary table (change, why, expected impact, risk) + 需要實際跑起來確認的地方 (benchmarks to run on server with the 648k export: endpoint timings before/after, crawl dry-run, index rebuild time/memory).
 Use subagents in parallel per area.
+
+## Addendum: Checkpoint statistics are boring — make them interesting
+Owner feedback: "make the checkpoint more interesting, the statistics are plain boring af."
+Current checkpoint (web/exports.ts queryCheckpoint + web/src/components/CheckpointViewer.tsx slides + archetype): totals, active days, messages/day, avg length, top authors, top words/reactions, code/media ratios, sparkline, RelationMap.
+Add genuinely interesting, story-driven stats computable from the SQLite index (respect year/author filters, cache, host timezone; must stay fast on 648k messages; degrade gracefully on tiny exports). Ideas to pick the best from / improve on:
+- Conversation dynamics: reply chains (longest thread, most-replied message, reply rate), conversation starters (who starts bursts after silence), monologue streaks (longest solo run), duo chemistry (top reply pairs / mutual reply ratio), ghosting (messages with zero replies/reactions %).
+- Time stories: peak minute/hour/day records ("busiest 10 minutes ever"), night-owl vs early-bird split, longest active streak + longest silence, comeback message after longest gap, hourly personality per top author.
+- Content gems: most-reacted message, most-quoted/replied, longest message, shortest-message author, emoji fingerprint per author, vocabulary richness (unique words), catchphrase detection (repeated phrases), question-asker rate, link/media/code personality.
+- Social graph: RelationMap upgrades (centrality, bridges between clusters, most-mentioned, mention reciprocity), channel migration (where activity moved over time), first-message / oldest-member moments, anniversary highlights ("on this day").
+- Wrapped-style presentation: superlative cards with evidence excerpts, comparisons ("enough messages to fill N novels / typed for X hours"), year-over-year deltas, percentile ranks for focus author ("top 1% night owl").
+Keep existing slides/API backward compatible (additive fields), HTML export + PNG card must include new highlights. Every new stat needs a test with fixture data. No fake/estimated numbers presented as exact.
