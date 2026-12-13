@@ -1860,6 +1860,732 @@
   cursor: pointer;
 }
 
+/* ----------------------------------------------------- Round 2 additions -- */
+
+.cp-pill--ok {
+  border-color: color-mix(in srgb, var(--ok) 44%, transparent);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.cp-card-snap-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 4px 9px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: var(--field-bg);
+  color: var(--muted);
+  font-size: 0.7rem;
+  font-weight: 500;
+  transition: border-color 140ms ease, color 140ms ease, background-color 140ms ease;
+}
+
+.cp-card-snap-btn:hover:not(:disabled) {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.cp-card-snap-btn:disabled {
+  opacity: 0.6;
+}
+
+/* Volume view toggle + Calendar Heatmap */
+
+.cp-volume-viz {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cp-volume-viz-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.cp-viz-toggle button {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 9px;
+  font-size: 0.7rem;
+}
+
+.cp-heatmap-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: var(--surface-raised);
+}
+
+:root[data-theme="dark"] .cp-heatmap-block {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cp-heatmap-scroll {
+  overflow-x: auto;
+  padding-bottom: 4px;
+}
+
+.cp-heatmap-months {
+  display: grid;
+  grid-template-columns: repeat(var(--cp-hm-weeks, 53), 11px);
+  gap: 3px;
+  margin-bottom: 4px;
+  min-width: max-content;
+}
+
+.cp-heatmap-month {
+  color: var(--faint);
+  font-size: 0.62rem;
+  line-height: 1;
+  white-space: nowrap;
+}
+
+.cp-heatmap-grid {
+  display: grid;
+  grid-template-rows: repeat(7, 11px);
+  grid-auto-flow: column;
+  grid-auto-columns: 11px;
+  gap: 3px;
+  min-width: max-content;
+}
+
+.cp-heatmap-cell,
+.cp-heatmap-swatch {
+  width: 11px;
+  height: 11px;
+  border-radius: 2px;
+  border: 1px solid var(--hairline-subtle);
+  background: var(--field-bg);
+}
+
+.cp-heatmap-cell {
+  padding: 0;
+  transition: transform 120ms ease, border-color 120ms ease;
+}
+
+.cp-heatmap-cell:hover:not(:disabled),
+.cp-heatmap-cell:focus-visible {
+  transform: scale(1.25);
+  border-color: var(--primary);
+  z-index: 1;
+}
+
+.cp-heatmap-cell--pad {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.cp-heatmap-cell[data-level="0"],
+.cp-heatmap-swatch[data-level="0"] {
+  background: var(--field-bg);
+}
+
+.cp-heatmap-cell[data-level="1"],
+.cp-heatmap-swatch[data-level="1"] {
+  background: color-mix(in srgb, var(--primary) 24%, var(--field-bg));
+}
+
+.cp-heatmap-cell[data-level="2"],
+.cp-heatmap-swatch[data-level="2"] {
+  background: color-mix(in srgb, var(--primary) 48%, var(--field-bg));
+}
+
+.cp-heatmap-cell[data-level="3"],
+.cp-heatmap-swatch[data-level="3"] {
+  background: color-mix(in srgb, var(--primary) 74%, var(--field-bg));
+}
+
+.cp-heatmap-cell[data-level="4"],
+.cp-heatmap-swatch[data-level="4"] {
+  background: var(--primary);
+}
+
+.cp-heatmap-cell--peak {
+  box-shadow: 0 0 0 1.5px var(--foreground);
+}
+
+.cp-heatmap-legend {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 4px;
+  color: var(--faint);
+  font-size: 0.65rem;
+}
+
+/* Narrative Arcs: Activity Eras, Channel Lifecycle, Cohorts, Legends */
+
+.cp-era-panel {
+  gap: 10px;
+}
+
+.cp-era-strip {
+  display: flex;
+  width: 100%;
+  gap: 4px;
+  min-height: 36px;
+}
+
+.cp-era-seg {
+  flex: 1 1 0;
+  min-width: 36px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-cover);
+  background: var(--field-bg);
+  color: var(--foreground);
+  font-size: 0.7rem;
+  font-weight: 500;
+  overflow: hidden;
+  transition: border-color 140ms ease, background-color 140ms ease;
+}
+
+.cp-era-seg-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-era-seg--genesis {
+  background: color-mix(in srgb, var(--accent) 18%, var(--field-bg));
+}
+
+.cp-era-seg--boom {
+  background: color-mix(in srgb, var(--ok) 20%, var(--field-bg));
+}
+
+.cp-era-seg--peak {
+  background: color-mix(in srgb, var(--primary) 34%, var(--field-bg));
+  border-color: var(--primary-ring);
+}
+
+.cp-era-seg--steady {
+  background: color-mix(in srgb, var(--primary) 16%, var(--field-bg));
+}
+
+.cp-era-seg--quiet {
+  background: var(--field-bg);
+  color: var(--muted);
+}
+
+.cp-era-seg--resurgence {
+  background: color-mix(in srgb, var(--warn) 22%, var(--field-bg));
+}
+
+.cp-era-seg--active {
+  border-color: var(--primary);
+  box-shadow: inset 0 0 0 1px var(--primary);
+}
+
+.cp-era-readout {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
+.cp-era-readout-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cp-era-readout-head strong {
+  color: var(--foreground);
+  font-size: 0.88rem;
+  font-weight: 600;
+}
+
+.cp-era-readout-head .cp-pill {
+  margin-top: 0;
+}
+
+.cp-era-readout-metrics {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  color: var(--muted);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-lifecycle-list,
+.cp-legend-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cp-lifecycle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding-bottom: 7px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.cp-lifecycle-row:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.cp-lifecycle-main {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.cp-lifecycle-main strong {
+  color: var(--foreground);
+  font-size: 0.8rem;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-shift-badge {
+  flex: none;
+  padding: 2px 8px;
+  border-radius: 999px;
+  border: 1px solid var(--hairline);
+  font-size: 0.66rem;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.cp-shift-badge--rising {
+  border-color: color-mix(in srgb, var(--ok) 44%, transparent);
+  background: var(--ok-soft);
+  color: var(--ok);
+}
+
+.cp-shift-badge--steady {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.cp-shift-badge--fading {
+  border-color: color-mix(in srgb, var(--warn) 44%, transparent);
+  background: var(--warn-soft);
+  color: var(--warn);
+}
+
+.cp-shift-badge--dormant {
+  border-color: color-mix(in srgb, var(--danger) 40%, transparent);
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.cp-shift-badge--single-month {
+  border-color: var(--hairline);
+  background: var(--field-bg);
+  color: var(--muted);
+}
+
+.cp-cohort-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+.cp-cohort-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 9px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-cover);
+  background: var(--surface-raised);
+}
+
+:root[data-theme="dark"] .cp-cohort-card {
+  background: rgba(255, 255, 255, 0.025);
+}
+
+.cp-cohort-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.cp-cohort-head strong {
+  color: var(--foreground);
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.cp-legend-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--hairline);
+}
+
+.cp-legend-item:last-child {
+  padding-bottom: 0;
+  border-bottom: 0;
+}
+
+.cp-legend-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+}
+
+.cp-legend-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cp-legend-copy strong {
+  color: var(--foreground);
+  font-size: 0.82rem;
+  font-weight: 500;
+}
+
+/* Records Board & Closest Races */
+
+.cp-records-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cp-record-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 13px 14px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: var(--surface-raised);
+}
+
+:root[data-theme="dark"] .cp-record-card {
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cp-record-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cp-record-head .cp-pill {
+  margin-top: 0;
+  padding: 0.14rem 0.5rem;
+  font-size: 0.65rem;
+}
+
+.cp-record-value {
+  color: var(--foreground);
+  font-size: 1.25rem;
+  font-weight: 300;
+  line-height: 1.15;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-record-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-top: auto;
+  padding-top: 6px;
+  border-top: 1px solid var(--hairline-subtle);
+}
+
+.cp-record-holder {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.74rem;
+  color: var(--foreground);
+}
+
+.cp-record-holder .cp-voice-avatar .avatar-icon {
+  width: 22px;
+  height: 22px;
+  font-size: 0.65rem;
+}
+
+.cp-record-holder > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-race-list {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 4px;
+}
+
+.cp-race-row {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cp-race-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cp-race-head strong {
+  color: var(--foreground);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.cp-race-contenders {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  font-size: 0.74rem;
+  color: var(--foreground);
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-race-contender {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cp-race-contender .avatar-icon {
+  width: 20px;
+  height: 20px;
+  font-size: 0.6rem;
+}
+
+.cp-race-contender--right {
+  color: var(--muted);
+  justify-content: flex-end;
+}
+
+.cp-race-bar {
+  display: flex;
+  height: 8px;
+  gap: 2px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--field-bg);
+}
+
+.cp-race-fill--first {
+  background: var(--primary);
+  border-radius: 999px 0 0 999px;
+}
+
+.cp-race-fill--second {
+  background: color-mix(in srgb, var(--accent) 45%, var(--field-bg));
+  border-radius: 0 999px 999px 0;
+}
+
+/* Focus Deep Dive: Percentiles & Personal Records */
+
+.cp-percentile-block {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+
+.cp-percentile-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.cp-percentile-row {
+  display: grid;
+  grid-template-columns: 78px minmax(0, 1fr) 36px;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.72rem;
+}
+
+.cp-percentile-label {
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.cp-percentile-track {
+  height: 7px;
+  border-radius: 999px;
+  background: var(--field-bg);
+  overflow: hidden;
+}
+
+.cp-percentile-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--primary);
+}
+
+.cp-percentile-val {
+  color: var(--foreground);
+  text-align: right;
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-personal-records-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 4px;
+}
+
+/* Language & Rituals: Code-switching bar */
+
+.cp-codeswitch-bar {
+  display: flex;
+  height: 8px;
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--field-bg);
+  margin: 4px 0;
+}
+
+.cp-codeswitch-seg--cjk {
+  background: var(--primary);
+}
+
+.cp-codeswitch-seg--mixed {
+  background: var(--ok);
+}
+
+.cp-codeswitch-seg--latin {
+  background: color-mix(in srgb, var(--accent) 55%, var(--field-bg));
+}
+
+/* Archetype: Random Gem & Quote Snap */
+
+.cp-highlight-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cp-gem-shuffle-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.cp-gem-shuffle-btn--active {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
+
+.cp-gem-tag {
+  color: var(--primary);
+  font-weight: 500;
+}
+
+.cp-moment-actions {
+  display: flex;
+  justify-content: flex-end;
+  margin-top: 4px;
+}
+
+/* Summary Card Preview Round 2 Badge */
+
+.cp-card-r2-badge {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 6px 10px;
+  border: 1px solid var(--primary-ring);
+  border-radius: var(--radius-inner);
+  background: var(--primary-soft);
+}
+
+.cp-card-r2-badge span {
+  color: var(--cp-card-accent);
+  font-size: 0.6rem;
+  font-weight: 600;
+  letter-spacing: 0.06em;
+  flex: none;
+}
+
+.cp-card-r2-badge strong {
+  color: var(--foreground);
+  font-size: 0.74rem;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (max-width: 860px) {
+  .cp-personal-records-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (max-width: 640px) {
+  .cp-records-grid,
+  .cp-cohort-grid,
+  .cp-personal-records-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .cp-era-strip {
+    flex-wrap: wrap;
+  }
+
+  .cp-race-contenders {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+}
+
 /* ----------------------------------------------------- Reduced motion -- */
 
 @media (prefers-reduced-motion: reduce) {

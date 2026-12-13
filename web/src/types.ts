@@ -867,6 +867,270 @@ export interface CheckpointExtras {
   }>;
 }
 
+export type CheckpointEraTone =
+  | "genesis"
+  | "boom"
+  | "peak"
+  | "steady"
+  | "quiet"
+  | "resurgence";
+
+export interface CheckpointEra {
+  id: string;
+  name: string;
+  tone: CheckpointEraTone;
+  start_month: string;
+  end_month: string;
+  months: number;
+  total_messages: number;
+  avg_per_month: number;
+  vs_overall_avg: number;
+}
+
+export type CheckpointChannelStatus =
+  | "rising"
+  | "steady"
+  | "fading"
+  | "dormant"
+  | "single-month";
+
+export interface CheckpointChannelLifecycle {
+  channel_id: string;
+  channel_name: string;
+  total_messages: number;
+  birth_month: string;
+  peak_month: string;
+  peak_count: number;
+  last_month: string;
+  active_months: number;
+  status: CheckpointChannelStatus;
+}
+
+export interface CheckpointAuthorCohort {
+  year: number;
+  count: number;
+  notable_members: CheckpointAuthor[];
+}
+
+export interface CheckpointReturningLegend {
+  author: CheckpointAuthor;
+  absence_days: number;
+  last_before_day: string;
+  returned_day: string;
+  comeback_message: CheckpointHighlightMessage | null;
+}
+
+export interface CheckpointNarrativeArcs {
+  eras: CheckpointEra[];
+  channel_lifecycle: CheckpointChannelLifecycle[];
+  cohorts: CheckpointAuthorCohort[];
+  newcomers_count: number;
+  departed_veterans: Array<{
+    author: CheckpointAuthor;
+    last_seen_day: string;
+    archive_messages: number;
+  }>;
+  returning_legends: CheckpointReturningLegend[];
+}
+
+export type CheckpointRecordCategory =
+  | "busiest-day"
+  | "busiest-hour"
+  | "most-chaotic-minute"
+  | "longest-message"
+  | "most-reacted"
+  | "longest-monologue"
+  | "biggest-revival"
+  | "longest-streak";
+
+export interface CheckpointRecordEntry {
+  category: CheckpointRecordCategory;
+  title: string;
+  value: number;
+  value_label: string;
+  date: string | null;
+  holder: CheckpointAuthor | null;
+  message_id: string | null;
+  broken_in_scope?: boolean;
+}
+
+export interface CheckpointClosestRace {
+  category: string;
+  title: string;
+  first: CheckpointAuthor;
+  second: CheckpointAuthor;
+  first_value: number;
+  second_value: number;
+  margin: number;
+  margin_pct: number;
+  unit_label: string;
+}
+
+export interface CheckpointRecordsBoard {
+  records: CheckpointRecordEntry[];
+  records_broken_count: number;
+  closest_races: CheckpointClosestRace[];
+}
+
+export interface CheckpointInsideJoke {
+  phrase: string;
+  count: number;
+  distinct_authors: number;
+  top_authors: CheckpointAuthor[];
+  first_seen: string;
+}
+
+export interface CheckpointCopypasta {
+  snippet: string;
+  length: number;
+  count: number;
+  distinct_authors: number;
+  first_seen: string;
+  first_author: CheckpointAuthor | null;
+}
+
+export interface CheckpointQuestionAnswerLatency {
+  answered_questions: number;
+  median_sec: number;
+  p25_sec: number;
+  p75_sec: number;
+  fastest_sec: number | null;
+  fastest_responder: CheckpointAuthor | null;
+}
+
+export interface CheckpointSentimentMonth {
+  month: string;
+  messages: number;
+  exclamation_rate: number;
+  caps_rate: number;
+  laugh_rate: number;
+}
+
+export interface CheckpointCodeSwitchStats {
+  text_messages: number;
+  cjk_only_count: number;
+  latin_only_count: number;
+  mixed_count: number;
+  other_count: number;
+  code_switch_rate: number;
+  cjk_share: number;
+  latin_share: number;
+}
+
+export interface CheckpointLanguage {
+  inside_jokes: CheckpointInsideJoke[];
+  copypastas: CheckpointCopypasta[];
+  question_answer_latency: CheckpointQuestionAnswerLatency | null;
+  sentiment_monthly: CheckpointSentimentMonth[];
+  code_switch: CheckpointCodeSwitchStats;
+}
+
+export interface CheckpointGreetingRitual {
+  morning_count: number;
+  night_count: number;
+  morning_champions: Array<{
+    author: CheckpointAuthor;
+    count: number;
+    avg_hour: number;
+  }>;
+  night_champions: Array<{
+    author: CheckpointAuthor;
+    count: number;
+    avg_hour: number;
+  }>;
+  first_of_day_champion: { author: CheckpointAuthor; days_won: number } | null;
+  last_of_day_champion: { author: CheckpointAuthor; days_won: number } | null;
+}
+
+export interface CheckpointWeeklyRitualHour {
+  weekday: number;
+  weekday_label: string;
+  hour: number;
+  count: number;
+  share: number;
+}
+
+export interface CheckpointAuthorStreak {
+  author: CheckpointAuthor;
+  days: number;
+  start: string;
+  end: string;
+}
+
+export interface CheckpointAlwaysOnline {
+  author: CheckpointAuthor;
+  distinct_hours: number;
+  active_days: number;
+  active_hours_total: number;
+  hours_per_active_day: number;
+}
+
+export interface CheckpointRituals {
+  daily_greetings: CheckpointGreetingRitual;
+  weekly_ritual_hour: CheckpointWeeklyRitualHour | null;
+  author_streaks: CheckpointAuthorStreak[];
+  always_online: CheckpointAlwaysOnline[];
+}
+
+export interface CheckpointCalendarHeatmap {
+  start_day: string | null;
+  end_day: string | null;
+  max_count: number;
+  total_days: number;
+  days: Array<[string, number]>;
+}
+
+export type CheckpointMemoryGemReason =
+  | "most-reacted"
+  | "on-this-day"
+  | "comeback"
+  | "peak-moment"
+  | "long-gem"
+  | "notable-quote";
+
+export interface CheckpointMemoryGem {
+  reason: CheckpointMemoryGemReason;
+  label: string;
+  message: CheckpointHighlightMessage;
+  reaction_count: number;
+  channel_name: string | null;
+}
+
+export interface CheckpointAuthorPercentiles {
+  eligible_authors: number;
+  messages: number;
+  active_days: number;
+  night_owl_ratio: number;
+  avg_length: number;
+  reply_rate: number;
+  reactions_received: number;
+}
+
+export interface CheckpointFocusDeepDive {
+  author: CheckpointFocusAuthor;
+  percentiles: CheckpointAuthorPercentiles | null;
+  personal_records: {
+    busiest_day: { day: string; count: number } | null;
+    peak_hour: CheckpointPeakHourRecord | null;
+    longest_streak: { start: string; end: string; days: number } | null;
+    longest_monologue: CheckpointMonologueRecord | null;
+    most_reacted: CheckpointReactedMessage | null;
+    longest_message: CheckpointHighlightMessage | null;
+    first_seen: string | null;
+    last_seen: string | null;
+  };
+  signature_hours: Array<{ hour: number; count: number; share: number }>;
+  hourly_24: number[];
+  top_partners: CheckpointMutualPair[];
+  vocabulary_fingerprint: Array<{
+    word: string;
+    count: number;
+    author_rate: number;
+    server_rate: number;
+    lift: number;
+  }>;
+}
+
 export interface CheckpointData {
   year: number | null;
   available_years: number[];
@@ -890,6 +1154,13 @@ export interface CheckpointData {
   content_gems?: CheckpointContentGems;
   social_extras?: CheckpointSocialExtras;
   extras?: CheckpointExtras;
+  narrative_arcs?: CheckpointNarrativeArcs;
+  records_board?: CheckpointRecordsBoard;
+  language?: CheckpointLanguage;
+  rituals?: CheckpointRituals;
+  calendar_heatmap?: CheckpointCalendarHeatmap;
+  memory_gems?: CheckpointMemoryGem[];
+  focus_deep_dive?: CheckpointFocusDeepDive | null;
 }
 
 export interface ExportCheckpointResponse {

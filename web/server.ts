@@ -75,6 +75,7 @@ import {
   queryMessage,
   queryMessages,
   queryStats,
+  refreshExport,
   refreshExports,
   reindexExport,
   removeImport,
@@ -2855,6 +2856,24 @@ function sanitizeCheckpointForShare(
   if (ext.social_extras !== undefined) {
     out.social_extras = sanitizeAvatarsDeep(ext.social_extras);
   }
+  if (ext.narrative_arcs !== undefined) {
+    out.narrative_arcs = sanitizeAvatarsDeep(ext.narrative_arcs);
+  }
+  if (ext.records_board !== undefined) {
+    out.records_board = sanitizeAvatarsDeep(ext.records_board);
+  }
+  if (ext.language !== undefined) {
+    out.language = sanitizeAvatarsDeep(ext.language);
+  }
+  if (ext.rituals !== undefined) {
+    out.rituals = sanitizeAvatarsDeep(ext.rituals);
+  }
+  if (ext.memory_gems !== undefined) {
+    out.memory_gems = sanitizeAvatarsDeep(ext.memory_gems);
+  }
+  if (ext.focus_deep_dive !== undefined) {
+    out.focus_deep_dive = sanitizeAvatarsDeep(ext.focus_deep_dive);
+  }
   if (options.redactHighlights) {
     cloned.highlights = { longest: null, first: null, last: null };
     cloned.stats.longest_message = null;
@@ -2874,6 +2893,46 @@ function sanitizeCheckpointForShare(
         milestones: Array.isArray(extras.milestones) ? [] : null,
       };
     }
+    if (out.memory_gems !== undefined) {
+      out.memory_gems = [];
+    }
+    const arcsSource = out.narrative_arcs ?? ext.narrative_arcs;
+    if (arcsSource && typeof arcsSource === "object") {
+      const arcs = arcsSource as Record<string, unknown>;
+      out.narrative_arcs = {
+        ...arcs,
+        returning_legends: Array.isArray(arcs.returning_legends)
+          ? arcs.returning_legends.map((entry) =>
+              entry && typeof entry === "object"
+                ? { ...(entry as Record<string, unknown>), comeback_message: null }
+                : entry
+            )
+          : arcs.returning_legends,
+      };
+    }
+    const langSource = out.language ?? ext.language;
+    if (langSource && typeof langSource === "object") {
+      out.language = {
+        ...(langSource as Record<string, unknown>),
+        copypastas: [],
+      };
+    }
+    const focusSource = out.focus_deep_dive ?? ext.focus_deep_dive;
+    if (focusSource && typeof focusSource === "object") {
+      const focus = focusSource as Record<string, unknown>;
+      const personalRecords =
+        focus.personal_records && typeof focus.personal_records === "object"
+          ? {
+              ...(focus.personal_records as Record<string, unknown>),
+              most_reacted: null,
+              longest_message: null,
+            }
+          : focus.personal_records;
+      out.focus_deep_dive = {
+        ...focus,
+        personal_records: personalRecords,
+      };
+    }
   }
   if (options.redactWordsAndDomains) {
     cloned.stats.top_words = [];
@@ -2883,6 +2942,21 @@ function sanitizeCheckpointForShare(
       out.content_gems = {
         ...(gemsSource as Record<string, unknown>),
         distinctive_words: [],
+      };
+    }
+    const langSource = out.language ?? ext.language;
+    if (langSource && typeof langSource === "object") {
+      out.language = {
+        ...(langSource as Record<string, unknown>),
+        inside_jokes: [],
+        copypastas: [],
+      };
+    }
+    const focusSource = out.focus_deep_dive ?? ext.focus_deep_dive;
+    if (focusSource && typeof focusSource === "object") {
+      out.focus_deep_dive = {
+        ...(focusSource as Record<string, unknown>),
+        vocabulary_fingerprint: [],
       };
     }
   }
@@ -2985,8 +3059,7 @@ async function handleExports(
 
   let summary = getExport(id);
   if (!summary || parts.length === 3) {
-    await refreshExports();
-    summary = getExport(id);
+    summary = await refreshExport(id);
   }
   if (!summary) {
     apiError(res, "export not found", 404);

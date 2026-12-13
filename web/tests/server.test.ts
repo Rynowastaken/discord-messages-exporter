@@ -23,7 +23,7 @@ import {
   setClientFactory,
   textChannels,
 } from "../server.js";
-import { getExportDirectory } from "../exports.js";
+import { closeExportCaches, getExportDirectory } from "../exports.js";
 import { recordLog } from "../log-buffer.js";
 
 interface JobInternals {
@@ -1081,6 +1081,96 @@ describe("browse API", () => {
       );
       assert.equal(cached.status, 304);
       assert.equal(await cached.text(), "");
+    } finally {
+      await fetch(`${base}/api/exports/${encodeURIComponent(exportId)}`, {
+        method: "DELETE",
+      });
+    }
+  });
+
+  test("GET /api/exports/:id returns exact facets across cache clears", async () => {
+    const payload = JSON.stringify({
+      export_metadata: {
+        mode: "server",
+        guild: { id: "909", name: "Facets API Guild" },
+        channels: [
+          { id: "c1", name: "general", status: "done" },
+          { id: "c2", name: "random", status: "done" },
+        ],
+        target_user_id: null,
+      },
+      messages: [
+        {
+          id: "fa1",
+          channel_id: "c1",
+          timestamp: "2026-04-01T10:00:00Z",
+          author: { id: "u1", username: "alice", global_name: "Alice" },
+          content: "hello https://example.com",
+          attachments: [],
+          reactions: [],
+        },
+        {
+          id: "fa2",
+          channel_id: "c2",
+          timestamp: "2026-04-02T11:00:00Z",
+          author: { id: "u2", username: "bob", global_name: "Bob" },
+          content: "```js\n1+1\n```",
+          attachments: [],
+          reactions: [],
+        },
+      ],
+    });
+
+    const importedRes = await fetch(base + "/api/exports/import", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Filename": "facets-api-fixture.json",
+      },
+      body: payload,
+    });
+    assert.equal(importedRes.status, 202);
+    const importedBody = (await importedRes.json()) as {
+      export: { id: string };
+    };
+    const exportId = importedBody.export.id;
+
+    try {
+      let firstBody: {
+        export: { id: string; status: string };
+        facets: {
+          authors: Array<{ id: string; name: string; count: number }>;
+          channels: Array<{ id: string; name: string; count: number }>;
+          first_timestamp: string | null;
+          last_timestamp: string | null;
+        } | null;
+      } | null = null;
+      for (let i = 0; i < 60; i += 1) {
+        const res = await fetch(
+          `${base}/api/exports/${encodeURIComponent(exportId)}`
+        );
+        assert.equal(res.status, 200);
+        const body = (await res.json()) as typeof firstBody;
+        if (body?.export.status === "ready") {
+          firstBody = body;
+          break;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+      assert.ok(firstBody?.facets, "expected ready facets on GET /api/exports/:id");
+      assert.equal(firstBody.facets.authors.length, 2);
+      assert.equal(firstBody.facets.channels.length, 2);
+      assert.equal(firstBody.facets.first_timestamp, "2026-04-01T10:00:00Z");
+      assert.equal(firstBody.facets.last_timestamp, "2026-04-02T11:00:00Z");
+
+      // Clear in-memory caches and re-fetch via GET /api/exports/:id (reads persisted meta.facets_v1)
+      closeExportCaches();
+      const coldRes = await fetch(
+        `${base}/api/exports/${encodeURIComponent(exportId)}`
+      );
+      assert.equal(coldRes.status, 200);
+      const coldBody = (await coldRes.json()) as typeof firstBody;
+      assert.deepEqual(coldBody?.facets, firstBody.facets);
     } finally {
       await fetch(`${base}/api/exports/${encodeURIComponent(exportId)}`, {
         method: "DELETE",

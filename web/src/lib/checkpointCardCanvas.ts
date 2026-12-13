@@ -82,6 +82,22 @@ export interface CheckpointCardMetrics {
   ];
   leftHighlight: CheckpointCardTile;
   rightHighlight: CheckpointCardHighlight;
+  round2Badge?: { label: string; value: string };
+}
+
+export interface SingleStatCardInput {
+  kicker: string;
+  title: string;
+  value: string;
+  subtitle?: string;
+  quote?: string;
+  badge?: string;
+  avatarUrl?: string | null;
+  avatarName?: string;
+  secondaryAvatarUrl?: string | null;
+  secondaryAvatarName?: string;
+  footerLeft?: string;
+  footerRight?: string;
 }
 
 function pct(ratio: number): string {
@@ -307,11 +323,99 @@ export function buildCheckpointCardMetrics(
     };
   }
 
+  const round2Badge = pickRound2Badge(checkpoint);
+
   return {
     kpis: [tile1, tile2, tile3, tile4],
     leftHighlight,
     rightHighlight,
+    ...(round2Badge ? { round2Badge } : {}),
   };
+}
+
+function normalizePercentile(value: number, scaleIsUnit: boolean): number {
+  const scaled = scaleIsUnit ? value * 100 : value;
+  return Math.max(0, Math.min(100, scaled));
+}
+
+function pickRound2Badge(
+  checkpoint: CheckpointData
+): { label: string; value: string } | undefined {
+  // Priority 1: top focus percentile
+  if (checkpoint.focus_author && checkpoint.focus_deep_dive?.percentiles) {
+    const p = checkpoint.focus_deep_dive.percentiles;
+    const rawEntries: Array<{ label: string; raw: number }> = [
+      { label: "messages", raw: p.messages },
+      { label: "active days", raw: p.active_days },
+      { label: "night owl", raw: p.night_owl_ratio },
+      { label: "avg length", raw: p.avg_length },
+      { label: "reply rate", raw: p.reply_rate },
+      { label: "reactions", raw: p.reactions_received },
+    ].filter((e) => Number.isFinite(e.raw));
+
+    if (rawEntries.length > 0) {
+      const maxRaw = Math.max(...rawEntries.map((e) => e.raw));
+      const scaleIsUnit = maxRaw > 0 && maxRaw <= 1;
+      const scored = rawEntries
+        .map((e) => ({
+          label: e.label,
+          pct: normalizePercentile(e.raw, scaleIsUnit),
+        }))
+        .sort((a, b) => b.pct - a.pct);
+      const best = scored[0];
+      if (best) {
+        const topPct = Math.max(1, Math.round(100 - best.pct));
+        return {
+          label: "TOP PERCENTILE",
+          value:
+            best.pct >= 50
+              ? `Top ${topPct}% · ${best.label}`
+              : `P${Math.round(best.pct)} · ${best.label}`,
+        };
+      }
+    }
+  }
+
+  // Priority 2: broken record
+  const board = checkpoint.records_board;
+  if (board && board.records.length > 0) {
+    const broken = board.records.find((r) => r.broken_in_scope);
+    if (broken) {
+      return {
+        label: "NEW RECORD",
+        value: `${broken.title} · ${broken.value_label}`,
+      };
+    }
+    if (board.records_broken_count > 0) {
+      const first = board.records[0];
+      return {
+        label: "RECORDS BROKEN",
+        value: `${fmt(board.records_broken_count)} new · ${first.title}`,
+      };
+    }
+  }
+
+  // Priority 3: weekly ritual hour
+  const ritual = checkpoint.rituals?.weekly_ritual_hour;
+  if (ritual) {
+    const hh = String(ritual.hour).padStart(2, "0");
+    return {
+      label: "WEEKLY RITUAL",
+      value: `${ritual.weekday_label} ${hh}:00 · ${compact(ritual.count)} msgs`,
+    };
+  }
+
+  // Priority 4: latest era
+  const eras = checkpoint.narrative_arcs?.eras;
+  if (eras && eras.length > 0) {
+    const latest = eras[eras.length - 1];
+    return {
+      label: "LATEST ERA",
+      value: `${latest.name} (${latest.start_month}–${latest.end_month})`,
+    };
+  }
+
+  return undefined;
 }
 
 /**
@@ -886,9 +990,10 @@ export async function renderCheckpointCardPng(
   }
 
   // 7. Mini sparkline bar strip
-  y += emojiStripH + 26;
+  const hasRound2Badge = Boolean(cardMetrics.round2Badge);
+  y += emojiStripH + (hasRound2Badge ? 16 : 26);
   const sparkPoints = aggregateSparkline(stats.activity);
-  const sparkH = 76;
+  const sparkH = hasRound2Badge ? 56 : 76;
   if (sparkPoints.length > 0) {
     const maxVal = Math.max(1, ...sparkPoints.map((p) => p.count));
     const barGap = sparkPoints.length > 24 ? 3 : 6;
@@ -899,7 +1004,7 @@ export async function renderCheckpointCardPng(
 
     sparkPoints.forEach((point, idx) => {
       const ratio = point.count / maxVal;
-      const bh = Math.max(4, Math.round(ratio * (sparkH - 12)));
+      const bh = Math.max(4, Math.round(ratio * (sparkH - 8)));
       const bx = innerX + idx * (barW + barGap);
       const by = y + sparkH - bh;
       const isPeak = point.count === maxVal && maxVal > 0;
@@ -909,6 +1014,36 @@ export async function renderCheckpointCardPng(
         : "rgba(139, 168, 156, 0.34)";
       ctx.fill();
     });
+  }
+
+  if (cardMetrics.round2Badge) {
+    const r2Y = y + sparkH + 14;
+    const r2H = 44;
+    drawRoundedRect(ctx, innerX, r2Y, innerW, r2H, 8);
+    ctx.fillStyle = COLORS.skySoft;
+    ctx.fill();
+    ctx.strokeStyle = COLORS.skyRing;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    ctx.textBaseline = "middle";
+    ctx.textAlign = "left";
+    ctx.font = `600 14px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.sky;
+    const labelText = cardMetrics.round2Badge.label;
+    ctx.fillText(labelText, innerX + 20, r2Y + r2H / 2 + 1);
+    const labelW = ctx.measureText(labelText).width;
+
+    ctx.font = `500 18px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.foreground;
+    ctx.textAlign = "right";
+    ctx.fillText(
+      truncateText(ctx, cardMetrics.round2Badge.value, innerW - labelW - 60),
+      innerX + innerW - 20,
+      r2Y + r2H / 2 + 1
+    );
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
   }
 
   // 8. Footer watermark above hairline
@@ -944,7 +1079,7 @@ export function formatCheckpointSummaryText(
 ): string {
   const { item, checkpoint, yearLabel, archetype } = input;
   const { stats, focus_author } = checkpoint;
-  const { kpis, leftHighlight, rightHighlight } =
+  const { kpis, leftHighlight, rightHighlight, round2Badge } =
     buildCheckpointCardMetrics(checkpoint);
   const title = focus_author
     ? `${focus_author.display_name} in ${item.name}`
@@ -963,6 +1098,12 @@ export function formatCheckpointSummaryText(
     formatTile(rightHighlight),
   ];
 
+  if (round2Badge) {
+    const r2Label =
+      round2Badge.label.charAt(0) + round2Badge.label.slice(1).toLowerCase();
+    lines.push(`• **${r2Label}:** ${round2Badge.value}`);
+  }
+
   if (stats.top_reactions.length > 0) {
     const emojis = stats.top_reactions
       .slice(0, 3)
@@ -972,4 +1113,302 @@ export function formatCheckpointSummaryText(
   }
 
   return lines.join("\n");
+}
+
+function wrapCanvasLines(
+  ctx: CanvasRenderingContext2D,
+  text: string,
+  maxWidth: number,
+  maxLines: number
+): string[] {
+  const cleaned = text.replace(/\s+/g, " ").trim();
+  if (!cleaned) return [];
+  const lines: string[] = [];
+  let current = "";
+  const tokens = cleaned.split(/(\s+)/);
+
+  for (const token of tokens) {
+    if (!token) continue;
+    const candidate = current ? `${current}${token}` : token.trimStart();
+    if (ctx.measureText(candidate).width <= maxWidth) {
+      current = candidate;
+      continue;
+    }
+    if (current.trim()) {
+      lines.push(current.trim());
+      if (lines.length >= maxLines) {
+        lines[maxLines - 1] = truncateText(
+          ctx,
+          `${lines[maxLines - 1]} ${token.trim()}`,
+          maxWidth
+        );
+        return lines;
+      }
+      current = token.trimStart();
+    } else {
+      // Single long word or CJK run: break by code points
+      let chunk = "";
+      for (const ch of Array.from(token)) {
+        if (ctx.measureText(chunk + ch).width > maxWidth && chunk) {
+          lines.push(chunk);
+          if (lines.length >= maxLines) {
+            lines[maxLines - 1] = truncateText(ctx, `${chunk}…`, maxWidth);
+            return lines;
+          }
+          chunk = ch;
+        } else {
+          chunk += ch;
+        }
+      }
+      current = chunk;
+    }
+  }
+
+  if (current.trim() && lines.length < maxLines) {
+    lines.push(current.trim());
+  }
+  return lines;
+}
+
+export async function renderSingleStatCardPng(
+  input: SingleStatCardInput
+): Promise<Blob> {
+  await waitForFonts();
+
+  const SIZE = 1080;
+  const [primaryImg, secondaryImg] = await Promise.all([
+    loadSafeImage(input.avatarUrl),
+    loadSafeImage(input.secondaryAvatarUrl),
+  ]);
+
+  const canvas = document.createElement("canvas");
+  canvas.width = SIZE;
+  canvas.height = SIZE;
+  const ctx = canvas.getContext("2d");
+  if (!ctx) {
+    throw new Error("Could not initialize Canvas 2D context.");
+  }
+
+  // Dark Ink ground + subtle radial accents
+  ctx.fillStyle = COLORS.base;
+  ctx.fillRect(0, 0, SIZE, SIZE);
+
+  const topGlow = ctx.createRadialGradient(160, 140, 20, 160, 140, 620);
+  topGlow.addColorStop(0, "rgba(139, 168, 156, 0.18)");
+  topGlow.addColorStop(1, "rgba(139, 168, 156, 0)");
+  ctx.fillStyle = topGlow;
+  ctx.fillRect(0, 0, SIZE, SIZE);
+
+  const cornerGlow = ctx.createRadialGradient(920, 880, 20, 920, 880, 560);
+  cornerGlow.addColorStop(0, "rgba(96, 125, 113, 0.14)");
+  cornerGlow.addColorStop(1, "rgba(96, 125, 113, 0)");
+  ctx.fillStyle = cornerGlow;
+  ctx.fillRect(0, 0, SIZE, SIZE);
+
+  // Outer flat glass frame
+  const pad = 56;
+  const frameW = SIZE - pad * 2;
+  const frameH = SIZE - pad * 2;
+  drawRoundedRect(ctx, pad, pad, frameW, frameH, 8);
+  ctx.fillStyle = COLORS.panel;
+  ctx.fill();
+  ctx.strokeStyle = COLORS.edge;
+  ctx.lineWidth = 1.5;
+  ctx.stroke();
+
+  const innerX = pad + 56;
+  const innerW = frameW - 112;
+  let y = pad + 64;
+
+  // Header kicker + optional badge pill
+  ctx.textBaseline = "alphabetic";
+  ctx.textAlign = "left";
+  ctx.font = `600 20px ${FONT_STACK}`;
+  ctx.fillStyle = COLORS.pink;
+  ctx.fillText(truncateText(ctx, input.kicker.toUpperCase(), innerW - 240), innerX, y + 18);
+
+  if (input.badge) {
+    ctx.font = `600 17px ${FONT_STACK}`;
+    const bText = truncateText(ctx, input.badge, 260);
+    const bW = ctx.measureText(bText).width + 32;
+    const bH = 38;
+    const bX = innerX + innerW - bW;
+    const bY = y - 10;
+    drawRoundedRect(ctx, bX, bY, bW, bH, 999);
+    ctx.fillStyle = COLORS.skySoft;
+    ctx.fill();
+    ctx.strokeStyle = COLORS.skyRing;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+    ctx.fillStyle = COLORS.sky;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText(bText, bX + bW / 2, bY + bH / 2 + 1);
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+  }
+
+  y += 66;
+  ctx.strokeStyle = COLORS.hairline;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(innerX, y);
+  ctx.lineTo(innerX + innerW, y);
+  ctx.stroke();
+
+  y += 58;
+
+  // Optional avatars (single or duo)
+  const hasPrimaryAvatar = Boolean(input.avatarName || input.avatarUrl);
+  const hasSecondaryAvatar = Boolean(
+    input.secondaryAvatarName || input.secondaryAvatarUrl
+  );
+
+  if (hasPrimaryAvatar && hasSecondaryAvatar) {
+    const avatarSize = 104;
+    const gap = 56;
+    const totalW = avatarSize * 2 + gap;
+    const startX = innerX + (innerW - totalW) / 2;
+    drawAvatar(ctx, primaryImg, input.avatarName ?? "?", startX, y, avatarSize);
+    ctx.font = `400 38px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.pink;
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.fillText("⇄", startX + avatarSize + gap / 2, y + avatarSize / 2 + 2);
+    drawAvatar(
+      ctx,
+      secondaryImg,
+      input.secondaryAvatarName ?? "?",
+      startX + avatarSize + gap,
+      y,
+      avatarSize
+    );
+    ctx.textAlign = "left";
+    ctx.textBaseline = "alphabetic";
+    y += avatarSize + 44;
+  } else if (hasPrimaryAvatar) {
+    const avatarSize = 84;
+    drawAvatar(ctx, primaryImg, input.avatarName ?? "?", innerX, y, avatarSize);
+    if (input.avatarName) {
+      ctx.font = `500 30px ${FONT_STACK}`;
+      ctx.fillStyle = COLORS.foreground;
+      ctx.fillText(
+        truncateText(ctx, input.avatarName, innerW - avatarSize - 28),
+        innerX + avatarSize + 24,
+        y + 42
+      );
+      ctx.font = `400 20px ${FONT_STACK}`;
+      ctx.fillStyle = COLORS.muted;
+      ctx.fillText(
+        truncateText(ctx, input.title, innerW - avatarSize - 28),
+        innerX + avatarSize + 24,
+        y + 74
+      );
+    }
+    y += avatarSize + 44;
+  }
+
+  // Title (when not already placed beside single avatar)
+  if (!hasPrimaryAvatar || hasSecondaryAvatar) {
+    ctx.font = `500 32px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.muted;
+    ctx.textAlign = hasSecondaryAvatar ? "center" : "left";
+    const titleX = hasSecondaryAvatar ? innerX + innerW / 2 : innerX;
+    ctx.fillText(truncateText(ctx, input.title, innerW), titleX, y);
+    y += 48;
+  }
+
+  // Main value or quote block
+  if (input.quote) {
+    const quoteBoxY = y;
+    const quoteBoxH = 320;
+    drawRoundedRect(ctx, innerX, quoteBoxY, innerW, quoteBoxH, 10);
+    ctx.fillStyle = COLORS.tile;
+    ctx.fill();
+    ctx.strokeStyle = COLORS.hairline;
+    ctx.lineWidth = 1;
+    ctx.stroke();
+
+    // Accent left bar
+    ctx.fillStyle = COLORS.pink;
+    ctx.fillRect(innerX + 24, quoteBoxY + 28, 4, quoteBoxH - 56);
+
+    ctx.textAlign = "left";
+    ctx.font = `400 34px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.foreground;
+    const lines = wrapCanvasLines(ctx, `“${input.quote}”`, innerW - 76, 6);
+    lines.forEach((line, idx) => {
+      ctx.fillText(line, innerX + 48, quoteBoxY + 68 + idx * 46);
+    });
+
+    y = quoteBoxY + quoteBoxH + 42;
+    if (input.value) {
+      ctx.font = `600 24px ${FONT_STACK}`;
+      ctx.fillStyle = COLORS.pink;
+      ctx.fillText(truncateText(ctx, input.value, innerW), innerX, y);
+      y += 38;
+    }
+  } else {
+    ctx.textAlign = hasSecondaryAvatar ? "center" : "left";
+    const valX = hasSecondaryAvatar ? innerX + innerW / 2 : innerX;
+    const valueFontSize = input.value.length > 18 ? 64 : input.value.length > 10 ? 84 : 108;
+    ctx.font = `300 ${valueFontSize}px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.pink;
+    ctx.fillText(
+      truncateText(ctx, input.value, innerW),
+      valX,
+      y + Math.round(valueFontSize * 0.85)
+    );
+    y += Math.round(valueFontSize * 1.15) + 18;
+  }
+
+  if (input.subtitle) {
+    ctx.textAlign = hasSecondaryAvatar ? "center" : "left";
+    const subX = hasSecondaryAvatar ? innerX + innerW / 2 : innerX;
+    ctx.font = `400 24px ${FONT_STACK}`;
+    ctx.fillStyle = COLORS.muted;
+    const subLines = wrapCanvasLines(ctx, input.subtitle, innerW, 2);
+    subLines.forEach((line, idx) => {
+      ctx.fillText(line, subX, y + idx * 34);
+    });
+  }
+
+  // Footer watermark
+  const footerY = pad + frameH - 48;
+  ctx.strokeStyle = COLORS.hairline;
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(innerX, footerY - 28);
+  ctx.lineTo(innerX + innerW, footerY - 28);
+  ctx.stroke();
+
+  ctx.font = `400 18px ${MONO_STACK}`;
+  ctx.fillStyle = COLORS.faint;
+  ctx.textAlign = "left";
+  ctx.fillText(
+    truncateText(
+      ctx,
+      input.footerLeft ?? "discord-messages-exporter · local archive",
+      innerW * 0.65
+    ),
+    innerX,
+    footerY
+  );
+
+  ctx.textAlign = "right";
+  ctx.fillText(
+    truncateText(ctx, input.footerRight ?? "checkpoint", innerW * 0.35),
+    innerX + innerW,
+    footerY
+  );
+
+  return new Promise<Blob>((resolve, reject) => {
+    canvas.toBlob((blob) => {
+      if (blob) {
+        resolve(blob);
+      } else {
+        reject(new Error("Canvas failed to encode PNG."));
+      }
+    }, "image/png");
+  });
 }

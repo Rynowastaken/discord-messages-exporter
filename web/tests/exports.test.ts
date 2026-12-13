@@ -9,9 +9,12 @@ import {
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { after, before, describe, test } from "node:test";
 import {
+  applyChannelNames,
   buildIndex,
+  closeExportCaches,
   configureExportLibrary,
   ensureIndexed,
   finalizeImport,
@@ -23,6 +26,7 @@ import {
   queryMessages,
   queryCheckpoint,
   queryStats,
+  refreshExport,
   refreshExports,
   removeImport,
 } from "../exports.js";
@@ -1307,6 +1311,396 @@ test("Area 3 optimizations: pagination, FTS count, median accuracy, duplicate gu
     assert.deepEqual(emptyCp.social_extras?.channel_cliques, []);
     assert.deepEqual(emptyCp.extras?.milestones, []);
     assert.equal(emptyCp.extras?.chronotype.hourly_24.length, 24);
+    assert.deepEqual(emptyCp.narrative_arcs?.eras, []);
+    assert.deepEqual(emptyCp.records_board?.records, []);
+    assert.equal(emptyCp.language?.question_answer_latency, null);
+    assert.equal(emptyCp.language?.code_switch.text_messages, 0);
+    assert.equal(emptyCp.rituals?.weekly_ritual_hour, null);
+    assert.deepEqual(emptyCp.calendar_heatmap?.days, []);
+    assert.deepEqual(emptyCp.memory_gems, []);
+    assert.equal(emptyCp.focus_deep_dive, null);
+  });
+
+  test("persists meta.facets_v1, handles duplicate IDs, lazy backfill, applyChannelNames invalidation, and refreshExport", async () => {
+    const alice = { id: "u1", username: "alice", global_name: "Alice" };
+    const bob = { id: "u2", username: "bob", global_name: "Bob" };
+
+    // 1. Clean export: precomputed meta.facets_v1 persisted during buildIndex
+    const cleanJob = "facets-clean";
+    const cleanDir = join(runsDir, cleanJob);
+    await mkdir(cleanDir, { recursive: true });
+    await writeFile(
+      join(cleanDir, "messages.json"),
+      JSON.stringify({
+        export_metadata: {
+          mode: "server",
+          guild: { id: "501", name: "Facets Guild" },
+          channels: [{ id: "c1", name: "c1", status: "done" }],
+        },
+        messages: [
+          {
+            id: "f1",
+            channel_id: "c1",
+            timestamp: "2026-01-01T10:00:00Z",
+            author: alice,
+            content: "hello https://example.com",
+            attachments: [{ id: "a1", content_type: "image/png" }],
+            reactions: [],
+          },
+          {
+            id: "f2",
+            channel_id: "c1",
+            timestamp: "2026-01-02T11:00:00Z",
+            author: bob,
+            content: "```ts\nconst x = 1;\n```",
+            attachments: [],
+            reactions: [],
+          },
+        ],
+      }),
+      "utf8"
+    );
+
+    // Refresh via refreshExport fallback (not yet in records)
+    const cleanId = `job-${cleanJob}`;
+    const discovered = await refreshExport(cleanId);
+    assert.ok(discovered);
+    assert.equal(discovered.id, cleanId);
+
+    await ensureIndexed(cleanId);
+    await waitFor(() => getExport(cleanId)?.status === "ready");
+
+    const dbPath = join(cleanDir, "explorer.sqlite");
+    const checkPersisted = (): string | null => {
+      const db = new DatabaseSync(dbPath, { readOnly: true });
+      try {
+        const row = db
+          .prepare("SELECT value FROM meta WHERE key = 'facets_v1'")
+          .get() as { value?: string } | undefined;
+        return row?.value ?? null;
+      } finally {
+        db.close();
+      }
+    };
+
+    const rawPersisted = checkPersisted();
+    assert.ok(rawPersisted, "expected meta.facets_v1 to be persisted during buildIndex");
+
+    // Cold read (after evicting in-memory caches) should return exact facets from meta.facets_v1
+    closeExportCaches();
+    const coldFacets = queryFacets(cleanId);
+    assert.ok(coldFacets);
+    assert.equal(coldFacets.authors.length, 2);
+    assert.equal(coldFacets.authors[0]?.name, "alice");
+    assert.equal(coldFacets.authors[1]?.name, "bob");
+    assert.equal(coldFacets.channels[0]?.id, "c1");
+    assert.equal(coldFacets.first_timestamp, "2026-01-01T10:00:00Z");
+    assert.equal(coldFacets.last_timestamp, "2026-01-02T11:00:00Z");
+
+    // Lazy backfill: delete meta.facets_v1, clear caches, queryFacets recomputes and writes it back
+    closeExportCaches();
+    const rwDb = new DatabaseSync(dbPath);
+    rwDb.prepare("DELETE FROM meta WHERE key = 'facets_v1'").run();
+    rwDb.close();
+    assert.equal(checkPersisted(), null);
+
+    const backfilled = queryFacets(cleanId);
+    assert.ok(backfilled);
+    assert.deepEqual(backfilled, coldFacets);
+    assert.ok(checkPersisted(), "expected queryFacets to lazily backfill meta.facets_v1");
+
+    // applyChannelNames invalidates meta.facets_v1 and subsequent queryFacets reflects updated name
+    const changed = applyChannelNames(cleanId, { c1: "general-chat" });
+    assert.equal(changed, 2);
+    assert.equal(checkPersisted(), null, "applyChannelNames must delete stale meta.facets_v1");
+    const updatedFacets = queryFacets(cleanId);
+    assert.equal(updatedFacets?.channels[0]?.name, "general-chat");
+    assert.ok(checkPersisted(), "queryFacets should re-backfill after applyChannelNames");
+
+    // refreshExport on already-known ready export stays fast and returns summary
+    const refreshed = await refreshExport(cleanId);
+    assert.equal(refreshed?.status, "ready");
+    assert.equal(refreshed?.id, cleanId);
+
+    // 2. Duplicate-ID export: meta.facets_v1 must match exact deduplicated SQLite counts
+    const dupJob = "facets-dup";
+    const dupDir = join(runsDir, dupJob);
+    await mkdir(dupDir, { recursive: true });
+    await writeFile(
+      join(dupDir, "messages.json"),
+      JSON.stringify({
+        export_metadata: {
+          mode: "server",
+          guild: { id: "502", name: "Dup Facets Guild" },
+          channels: [{ id: "c1", name: "general", status: "done" }],
+        },
+        messages: [
+          {
+            id: "d1",
+            channel_id: "c1",
+            timestamp: "2026-02-01T10:00:00Z",
+            author: alice,
+            content: "first version",
+            attachments: [],
+            reactions: [],
+          },
+          {
+            id: "d1",
+            channel_id: "c1",
+            timestamp: "2026-02-01T10:00:00Z",
+            author: bob,
+            content: "replaced version",
+            attachments: [],
+            reactions: [],
+          },
+        ],
+      }),
+      "utf8"
+    );
+    const dupId = `job-${dupJob}`;
+    await refreshExport(dupId);
+    await ensureIndexed(dupId);
+    await waitFor(() => getExport(dupId)?.status === "ready");
+    closeExportCaches();
+    const dupFacets = queryFacets(dupId);
+    assert.ok(dupFacets);
+    assert.deepEqual(dupFacets.authors, [{ id: "u2", name: "bob", count: 1 }]);
+  });
+
+  test("computes Round 2 Checkpoint analytics and degrades gracefully on tiny exports", async () => {
+    const alice = { id: "u1", username: "alice", global_name: "Alice" };
+    const bob = { id: "u2", username: "bob", global_name: "Bob" };
+    const cara = { id: "u3", username: "cara", global_name: "Cara" };
+    const vet = { id: "u4", username: "veteran", global_name: "Veteran" };
+
+    const pasta =
+      "This is a legendary forty-plus character copypasta repeated verbatim across the server!";
+    const messages: CheckpointFixtureMessage[] = [
+      // 2024: Veteran active (6 msgs -> departs before 2026), Alice joins in 2024
+      ...Array.from({ length: 6 }, (_, i) => ({
+        id: `v${i + 1}`,
+        channel_id: "c1",
+        timestamp: `2024-03-0${i + 1}T10:00:00Z`,
+        author: vet,
+        content: `veteran archive post ${i + 1}`,
+      })),
+      {
+        id: "a2024",
+        channel_id: "c1",
+        timestamp: "2024-04-01T08:00:00Z",
+        author: alice,
+        content: "good morning from 2024",
+      },
+      // 2026-01: Alice returns after >60d absence (returning legend!), greetings, Q&A, code-switch, inside joke, copypasta
+      {
+        id: "r1",
+        channel_id: "c1",
+        timestamp: "2026-01-05T07:00:00Z",
+        author: alice,
+        content: "早安 everyone! back after so long",
+        reactions: [{ emoji: { name: "🎉" }, count: 5 }],
+      },
+      {
+        id: "r2",
+        channel_id: "c1",
+        timestamp: "2026-01-05T07:00:30Z",
+        author: bob,
+        content: "good morning! how are you?",
+        message_reference: { message_id: "r1" },
+      },
+      {
+        id: "r3",
+        channel_id: "c1",
+        timestamp: "2026-01-05T07:00:45Z",
+        author: alice,
+        content: "doing great! certified hood classic",
+        message_reference: { message_id: "r2" },
+      },
+      {
+        id: "r4",
+        channel_id: "c1",
+        timestamp: "2026-01-05T23:30:00Z",
+        author: bob,
+        content: "晚安 good night everyone",
+      },
+      // Inside joke repeated by 3 authors ("certified hood classic") + copypasta by 2 authors
+      {
+        id: "r5",
+        channel_id: "c1",
+        timestamp: "2026-01-06T08:00:00Z",
+        author: bob,
+        content: "certified hood classic",
+      },
+      {
+        id: "r6",
+        channel_id: "c1",
+        timestamp: "2026-01-06T08:01:00Z",
+        author: cara,
+        content: "certified hood classic",
+      },
+      {
+        id: "r7",
+        channel_id: "c1",
+        timestamp: "2026-01-06T08:02:00Z",
+        author: alice,
+        content: "certified hood classic",
+      },
+      {
+        id: "r8",
+        channel_id: "c1",
+        timestamp: "2026-01-06T08:05:00Z",
+        author: alice,
+        content: pasta,
+      },
+      {
+        id: "r9",
+        channel_id: "c1",
+        timestamp: "2026-01-06T08:06:00Z",
+        author: bob,
+        content: pasta,
+      },
+      // Multi-day streak for Alice (Jan 5, 6, 7) + CJK only + Latin only + mixed
+      {
+        id: "r10",
+        channel_id: "c2",
+        timestamp: "2026-01-07T09:00:00Z",
+        author: alice,
+        content: "今天天氣真好哈哈",
+      },
+      {
+        id: "r11",
+        channel_id: "c2",
+        timestamp: "2026-02-10T14:00:00Z",
+        author: bob,
+        content: "anyone playing tonight?",
+      },
+      {
+        id: "r12",
+        channel_id: "c2",
+        timestamp: "2026-02-10T14:00:25Z",
+        author: cara,
+        content: "count me in!",
+        message_reference: { message_id: "r11" },
+      },
+      {
+        id: "r13",
+        channel_id: "c2",
+        timestamp: "2026-03-15T18:00:00Z",
+        author: cara,
+        content: "hello from march in coffee club!",
+      },
+      {
+        id: "r14",
+        channel_id: "c2",
+        timestamp: "2026-04-20T20:00:00Z",
+        author: alice,
+        content: "april espresso update with extra foam and crema for the whole team!",
+      },
+    ];
+
+    const id = await createCheckpointExport("round2-story", messages, [
+      { id: "c1", name: "general", status: "done" },
+      { id: "c2", name: "coffee-club", status: "done" },
+    ]);
+
+    const cp2026 = queryCheckpoint(id, { year: 2026 });
+    assert.ok(cp2026);
+
+    // 1. Narrative arcs
+    assert.ok(cp2026.narrative_arcs);
+    assert.ok(cp2026.narrative_arcs.eras.length >= 1);
+    assert.ok(cp2026.narrative_arcs.channel_lifecycle.length === 2);
+    assert.ok(cp2026.narrative_arcs.cohorts.some((c) => c.year === 2024));
+    assert.ok(cp2026.narrative_arcs.cohorts.some((c) => c.year === 2026));
+    assert.equal(cp2026.narrative_arcs.newcomers_count, 2); // bob & cara joined in 2026
+    assert.ok(
+      cp2026.narrative_arcs.departed_veterans.some((v) => v.author.id === "u4")
+    );
+    assert.ok(
+      cp2026.narrative_arcs.returning_legends.some(
+        (l) => l.author.id === "u1" && l.absence_days >= 60 && l.comeback_message?.id === "r1"
+      )
+    );
+
+    // 2. Records board
+    assert.ok(cp2026.records_board);
+    assert.ok(cp2026.records_board.records.length >= 5);
+    assert.ok(cp2026.records_board.records_broken_count >= 1);
+
+    // 3. Language
+    assert.ok(cp2026.language);
+    assert.ok(
+      cp2026.language.inside_jokes.some(
+        (j) => j.phrase.toLowerCase() === "certified hood classic" && j.distinct_authors >= 2
+      )
+    );
+    assert.ok(
+      cp2026.language.copypastas.some(
+        (c) => c.count === 2 && c.distinct_authors === 2
+      )
+    );
+    assert.ok(cp2026.language.question_answer_latency);
+    assert.ok(cp2026.language.question_answer_latency.answered_questions >= 2);
+    assert.ok(cp2026.language.sentiment_monthly.length >= 4);
+    assert.ok(cp2026.language.code_switch.mixed_count >= 1);
+    assert.ok(cp2026.language.code_switch.cjk_only_count >= 1);
+    assert.ok(cp2026.language.code_switch.latin_only_count >= 1);
+    assert.ok(cp2026.language.code_switch.code_switch_rate > 0);
+
+    // 4. Rituals
+    assert.ok(cp2026.rituals);
+    assert.ok(cp2026.rituals.daily_greetings.morning_count >= 2);
+    assert.ok(cp2026.rituals.daily_greetings.night_count >= 1);
+    assert.ok(cp2026.rituals.daily_greetings.first_of_day_champion);
+    assert.ok(cp2026.rituals.daily_greetings.last_of_day_champion);
+    assert.ok(cp2026.rituals.weekly_ritual_hour);
+    assert.ok(
+      cp2026.rituals.author_streaks.some((s) => s.author.id === "u1" && s.days === 3)
+    );
+    assert.ok(cp2026.rituals.always_online.length >= 1);
+
+    // 5. Calendar heatmap
+    assert.ok(cp2026.calendar_heatmap);
+    assert.equal(cp2026.calendar_heatmap.start_day, "2026-01-05");
+    assert.equal(cp2026.calendar_heatmap.end_day, "2026-04-20");
+    assert.ok(cp2026.calendar_heatmap.days.length >= 5);
+
+    // 6. Memory gems (deduplicated)
+    assert.ok(cp2026.memory_gems && cp2026.memory_gems.length >= 2);
+    const gemIds = cp2026.memory_gems.map((g) => g.message.id);
+    assert.equal(new Set(gemIds).size, gemIds.length);
+    assert.equal(cp2026.focus_deep_dive, null);
+
+    // 7. Focus-author deep dive
+    const aliceFocus = queryCheckpoint(id, { year: 2026, author: "u1" });
+    assert.ok(aliceFocus?.focus_deep_dive);
+    assert.equal(aliceFocus.focus_deep_dive.author.id, "u1");
+    assert.ok(aliceFocus.focus_deep_dive.percentiles);
+    assert.ok(aliceFocus.focus_deep_dive.percentiles.eligible_authors >= 2);
+    assert.equal(aliceFocus.focus_deep_dive.hourly_24.length, 24);
+    assert.ok(aliceFocus.focus_deep_dive.signature_hours.length >= 1);
+    assert.ok(aliceFocus.focus_deep_dive.top_partners.length >= 1);
+    assert.equal(aliceFocus.focus_deep_dive.personal_records.most_reacted?.id, "r1");
+
+    // 8. Tiny 1-message export graceful degradation
+    const tinyId = await createCheckpointExport("round2-tiny", [
+      {
+        id: "t1",
+        channel_id: "c1",
+        timestamp: "2026-06-01T12:00:00Z",
+        author: alice,
+        content: "solo message",
+      },
+    ]);
+    const tinyCp = queryCheckpoint(tinyId);
+    assert.ok(tinyCp);
+    assert.equal(tinyCp.narrative_arcs?.eras.length, 1);
+    assert.equal(tinyCp.narrative_arcs?.channel_lifecycle[0]?.status, "single-month");
+    assert.equal(tinyCp.language?.question_answer_latency, null);
+    assert.deepEqual(tinyCp.language?.inside_jokes, []);
+    assert.deepEqual(tinyCp.language?.copypastas, []);
+    assert.equal(tinyCp.calendar_heatmap?.total_days, 1);
+    assert.equal(tinyCp.focus_deep_dive, null);
   });
 });
 
