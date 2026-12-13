@@ -117,11 +117,11 @@
   box-shadow: none;
 }
 
-/* 7-segment story progress bar */
+/* Dynamic N-segment story progress bar */
 
 .cp-progress {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--cp-slide-count, 10), minmax(0, 1fr));
   gap: 6px;
   margin-bottom: 22px;
 }
@@ -266,6 +266,13 @@
   letter-spacing: -0.025em;
 }
 
+.cp-pill-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 6px;
+}
+
 .cp-pill {
   display: inline-flex;
   align-items: center;
@@ -278,6 +285,16 @@
   color: var(--muted);
   font-size: 0.72rem;
   font-weight: 500;
+}
+
+.cp-pill-row .cp-pill {
+  margin-top: 0;
+}
+
+.cp-pill--accent {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+  color: var(--primary);
 }
 
 /* Inner flat tiles (strictly no nested glass/blur) */
@@ -522,6 +539,55 @@
   border: 1px solid var(--primary-ring);
 }
 
+.cp-clique-strip {
+  gap: 10px;
+}
+
+.cp-clique-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cp-clique-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cp-clique-channel {
+  color: var(--foreground);
+  font-size: 0.78rem;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-clique-regulars {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.cp-clique-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px 2px 3px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--muted);
+  font-size: 0.7rem;
+}
+
+.cp-clique-chip .avatar-icon {
+  width: 18px;
+  height: 18px;
+  font-size: 0.56rem;
+}
+
 /* ----------------------------------------- Slide 4: Voices & Sidekick -- */
 
 .cp-split-grid {
@@ -619,9 +685,15 @@
 .cp-habit-list > div {
   display: flex;
   justify-content: space-between;
+  gap: 8px;
   padding-top: 8px;
   border-top: 1px solid var(--hairline);
   font-size: 0.78rem;
+}
+
+.cp-habit-list--tight > div:first-child {
+  padding-top: 0;
+  border-top: 0;
 }
 
 .cp-habit-list dt {
@@ -630,10 +702,295 @@
 
 .cp-habit-list dd {
   color: var(--foreground);
+  text-align: right;
   font-variant-numeric: tabular-nums;
 }
 
-/* ------------------------------------------- Slide 5: Emojis & Words -- */
+.cp-reciprocity-panel {
+  gap: 8px;
+}
+
+.cp-reciprocity-list {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cp-reciprocity-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.025);
+  font-size: 0.74rem;
+}
+
+.cp-reciprocity-names {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.cp-reciprocity-meta {
+  color: var(--primary);
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------- Slide 5: Server Awards -- */
+
+.cp-awards-layout {
+  display: grid;
+  grid-template-columns: minmax(0, 1.45fr) minmax(220px, 0.85fr);
+  gap: 12px;
+  align-items: start;
+}
+
+.cp-awards-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cp-award-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-inner);
+  background: rgba(255, 255, 255, 0.03);
+}
+
+.cp-award-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cp-award-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 8px;
+  border: 1px solid var(--primary-ring);
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary);
+  font-size: 0.68rem;
+  font-weight: 500;
+}
+
+.cp-award-metric {
+  color: var(--foreground);
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-award-winner {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.cp-award-winner-copy {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.cp-award-winner-copy strong {
+  color: var(--foreground);
+  font-size: 0.84rem;
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-award-winner-copy span {
+  color: var(--faint);
+  font-size: 0.68rem;
+}
+
+.cp-award-tagline {
+  color: var(--muted);
+  font-size: 0.72rem;
+  line-height: 1.45;
+}
+
+.cp-awards-empty {
+  grid-column: 1 / -1;
+  align-items: flex-start;
+  gap: 8px;
+}
+
+/* 5-axis SVG Chat DNA Radar */
+
+.cp-dna-radar {
+  align-items: center;
+  gap: 8px;
+}
+
+.cp-dna-radar-head {
+  width: 100%;
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cp-dna-radar-svg {
+  width: 100%;
+  max-width: 240px;
+  height: auto;
+  display: block;
+}
+
+.cp-dna-grid-ring {
+  fill: none;
+  stroke: var(--hairline);
+  stroke-width: 1;
+}
+
+.cp-dna-axis {
+  stroke: var(--hairline);
+  stroke-width: 1;
+}
+
+.cp-dna-shape {
+  fill: color-mix(in srgb, var(--primary) 24%, transparent);
+  stroke: var(--primary);
+  stroke-width: 1.75;
+  stroke-linejoin: round;
+}
+
+.cp-dna-dot {
+  fill: var(--primary);
+}
+
+.cp-dna-label {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 500;
+}
+
+/* ------------------------------------ Slide 6: Conversation Dynamics -- */
+
+.cp-dynamics-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.cp-mini-author-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.cp-mini-author-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.78rem;
+}
+
+.cp-mini-author-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--foreground);
+  font-weight: 500;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cp-mini-author-meta {
+  flex: none;
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* 24-hour Chronotype circadian strip */
+
+.cp-clock-24 {
+  gap: 10px;
+}
+
+.cp-clock-24-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cp-clock-24-title {
+  display: block;
+  margin-top: 2px;
+  color: var(--foreground);
+  font-size: 0.92rem;
+  font-weight: 500;
+}
+
+.cp-clock-24-bars {
+  display: grid;
+  grid-template-columns: repeat(24, minmax(0, 1fr));
+  gap: 4px;
+  align-items: end;
+}
+
+.cp-clock-24-col {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+}
+
+.cp-clock-24-track {
+  width: 100%;
+  height: 54px;
+  display: flex;
+  align-items: flex-end;
+  border-radius: 3px;
+  background: rgba(255, 255, 255, 0.04);
+  overflow: hidden;
+}
+
+.cp-clock-24-fill {
+  width: 100%;
+  border-radius: 3px 3px 0 0;
+  background: rgba(255, 255, 255, 0.2);
+}
+
+.cp-clock-24-col--sleep .cp-clock-24-track {
+  background: rgba(255, 255, 255, 0.02);
+}
+
+.cp-clock-24-col--sleep .cp-clock-24-fill {
+  background: rgba(255, 255, 255, 0.09);
+}
+
+.cp-clock-24-col--peak .cp-clock-24-fill {
+  background: var(--primary);
+}
+
+.cp-clock-24-tick {
+  height: 12px;
+  color: var(--faint);
+  font-family: var(--font-mono);
+  font-size: 0.6rem;
+  font-variant-numeric: tabular-nums;
+}
+
+/* ------------------------------------------- Slide 7: Emojis & Words -- */
 
 .cp-reactions-block {
   display: flex;
@@ -724,6 +1081,22 @@
   font-variant-numeric: tabular-nums;
 }
 
+.cp-word-chip--lift {
+  border-color: var(--primary-ring);
+  background: var(--primary-soft);
+  font-size: 0.76rem;
+}
+
+.cp-word-chip--lift sup {
+  color: var(--primary);
+}
+
+.cp-lift-block {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px solid var(--hairline);
+}
+
 .cp-domain-list {
   display: flex;
   flex-direction: column;
@@ -753,7 +1126,7 @@
   white-space: nowrap;
 }
 
-/* -------------------------------------- Slide 6: Archetype & Moment -- */
+/* -------------------------------------- Slide 8: Archetype & Moment -- */
 
 .cp-archetype-card {
   gap: 10px;
@@ -790,6 +1163,7 @@
 
 .cp-highlight-tabs {
   display: inline-flex;
+  flex-wrap: wrap;
   gap: 6px;
 }
 
@@ -843,7 +1217,88 @@
   overflow-wrap: anywhere;
 }
 
-/* ------------------------------------ Slide 7: Shareable Card Preview -- */
+.cp-reacted-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.cp-reacted-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border: 1px solid var(--hairline);
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.025);
+  color: var(--muted);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-reacted-chip .cp-emoji-img {
+  width: 16px;
+  height: 16px;
+}
+
+.cp-reacted-chip .cp-emoji-text {
+  font-size: 0.9rem;
+}
+
+/* ---------------------------------- Slide 9: Records & Time Capsule -- */
+
+.cp-milestone-list {
+  list-style: none;
+  margin: 6px 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.cp-milestone-item {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-left: 12px;
+  border-left: 2px solid var(--primary-ring);
+}
+
+.cp-milestone-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.cp-milestone-tag {
+  color: var(--primary);
+  font-family: var(--font-mono);
+  font-size: 0.7rem;
+  font-weight: 600;
+}
+
+.cp-milestone-meta {
+  color: var(--faint);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.cp-milestone-meta strong {
+  color: var(--foreground);
+  font-weight: 500;
+}
+
+.cp-milestone-quote {
+  color: var(--muted);
+  font-size: 0.78rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+/* ------------------------------------ Slide 10: Shareable Card Preview -- */
 
 .cp-share-layout {
   display: grid;
@@ -1110,7 +1565,9 @@
 
 @media (max-width: 860px) {
   .checkpoint-grid,
-  .cp-share-layout {
+  .cp-share-layout,
+  .cp-awards-layout,
+  .cp-clique-grid {
     grid-template-columns: 1fr;
   }
 
@@ -1141,7 +1598,9 @@
 
   .cp-cover-footer,
   .cp-kpi-grid,
-  .cp-split-grid {
+  .cp-split-grid,
+  .cp-awards-grid,
+  .cp-dynamics-grid {
     grid-template-columns: 1fr;
   }
 

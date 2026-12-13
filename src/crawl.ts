@@ -28,13 +28,15 @@ import {
   assembleLines,
   type AssemblyResult,
 } from "./assemble.js";
-import { slimMessage } from "./schema.js";
+import { slimMessage, type SlimMessage } from "./schema.js";
 import {
   splitRanges,
   StopSignal,
   toSnowflake,
 } from "./util.js";
 import type { ExportMode } from "./types.js";
+
+const PAGE_FLUSH_BATCH_SIZE = 1000;
 
 export type ProgressCallback = (stats: CrawlStats) => void;
 
@@ -107,6 +109,7 @@ interface CrawlManifest {
   ranges: number;
   mode: string;
   lineOutput: boolean;
+  includeAttachments: boolean;
 }
 
 export class Crawler {
@@ -115,6 +118,8 @@ export class Crawler {
   private readonly progress?: ProgressCallback;
   private readonly progressInterval: number;
   readonly stopSignal: StopSignal;
+  private readonly fatalController = new AbortController();
+  private readonly runSignal: AbortSignal;
   private readonly pagesDir: string;
   private readonly doneDir: string;
   private readonly errorsPath: string;
@@ -137,6 +142,10 @@ export class Crawler {
     this.progress = options.progress;
     this.progressInterval = options.progressInterval ?? 10;
     this.stopSignal = options.stopSignal ?? new StopSignal();
+    this.runSignal = AbortSignal.any([
+      this.stopSignal.signal,
+      this.fatalController.signal,
+    ]);
     this.pagesDir = join(config.workdir, "pages");
     this.doneDir = join(config.workdir, "done");
     this.errorsPath = join(config.workdir, "errors.log");
@@ -160,6 +169,7 @@ export class Crawler {
       ranges: this.config.ranges ?? 140,
       mode: this.config.mode ?? "author",
       lineOutput: this.config.lineOutput === true,
+      includeAttachments: this.config.includeAttachments !== false,
     };
     if (await exists(manifestPath)) {
       let previous: Partial<CrawlManifest>;
@@ -180,7 +190,8 @@ export class Crawler {
         previous.loId === manifest.loId &&
         previous.ranges === manifest.ranges &&
         previous.mode === manifest.mode &&
-        previous.lineOutput === manifest.lineOutput;
+        previous.lineOutput === manifest.lineOutput &&
+        (previous.includeAttachments ?? true) === manifest.includeAttachments;
       if (!same) {
         throw new AssemblyError(
           `work directory ${this.config.workdir} belongs to a different ` +
@@ -190,11 +201,18 @@ export class Crawler {
       }
       // Preserve the original hiId partition on resume so range boundaries do not shift.
       if (previous.hiId && previous.hiId !== manifest.hiId) {
-        this.ranges = splitRanges(
-          BigInt(previous.loId!),
-          BigInt(previous.hiId),
-          manifest.ranges
-        );
+        let prevLo: bigint;
+        let prevHi: bigint;
+        try {
+          prevLo = BigInt(previous.loId!);
+          prevHi = BigInt(previous.hiId);
+        } catch {
+          throw new AssemblyError(
+            `${manifestPath} has an invalid range boundary; use a different work directory ` +
+              "or delete it to start over"
+          );
+        }
+        this.ranges = splitRanges(prevLo, prevHi, manifest.ranges);
         this.stats.rangesTotal = this.ranges.length;
       }
       return;
@@ -208,24 +226,44 @@ export class Crawler {
     return join(this.doneDir, `${pad(index)}.done`);
   }
 
-  private async cleanRangePages(index: number): Promise<void> {
-    const prefix = `r${pad(index)}_`;
+  private async cleanIncompletePages(): Promise<void> {
     let entries: string[];
     try {
       entries = await readdir(this.pagesDir);
     } catch {
       return;
     }
-    await Promise.all(
-      entries
-        .filter((name) => name.startsWith(prefix))
-        .map((name) => rm(join(this.pagesDir, name), { force: true }))
-    );
+    const toRemove: string[] = [];
+    for (const name of entries) {
+      if (name.endsWith(".tmp")) {
+        toRemove.push(name);
+        continue;
+      }
+      const match = /^r(\d+)_.*\.json$/.exec(name);
+      if (match && !this.completedRanges.has(Number(match[1]))) {
+        toRemove.push(name);
+      }
+    }
+    if (toRemove.length > 0) {
+      await Promise.all(
+        toRemove.map((name) => rm(join(this.pagesDir, name), { force: true }))
+      );
+    }
+  }
+
+  private async flushPage(
+    index: number,
+    seq: number,
+    hits: SlimMessage[]
+  ): Promise<void> {
+    const path = join(this.pagesDir, `r${pad(index)}_${pad(seq)}.json`);
+    const tmp = `${path}.tmp`;
+    await writeFile(tmp, JSON.stringify(hits), "utf8");
+    await rename(tmp, path);
   }
 
   private async runRange(index: number, lo: bigint, hi: bigint): Promise<void> {
     if (this.completedRanges.has(index)) return;
-    await this.cleanRangePages(index);
 
     let before: bigint | null = hi;
     let pagesFetched = 0;
@@ -233,19 +271,20 @@ export class Crawler {
     let matched = 0;
     let scanned = 0;
     const includeAttachments = this.config.includeAttachments !== false;
+    let pendingHits: SlimMessage[] = [];
     for (;;) {
       if (this.stopSignal.isSet() || this.fatal) return;
       const batch: DiscordMessage[] = await this.client.messagesBefore(
         this.config.channelId,
         before,
         100,
-        this.stopSignal.signal
+        this.runSignal
       );
       if (!batch.length) break;
 
       let keptCount = 0;
+      let batchMatched = 0;
       let oldest = 0n;
-      const hits = [];
       for (let i = 0; i < batch.length; i += 1) {
         const message = batch[i];
         const id = toSnowflake(message.id);
@@ -256,34 +295,36 @@ export class Crawler {
           this.config.authorId === null ||
           message.author?.id === this.config.authorId
         ) {
-          hits.push(slimMessage(message, { includeAttachments }));
+          pendingHits.push(slimMessage(message, { includeAttachments }));
+          batchMatched += 1;
         }
       }
 
       pagesFetched += 1;
-      matched += hits.length;
+      matched += batchMatched;
       scanned += keptCount;
 
-      if (hits.length > 0) {
+      if (pendingHits.length >= PAGE_FLUSH_BATCH_SIZE) {
         pagesWritten += 1;
-        const path = join(
-          this.pagesDir,
-          `r${pad(index)}_${pad(pagesWritten)}.json`
-        );
-        const tmp = `${path}.tmp`;
-        await writeFile(tmp, JSON.stringify(hits), "utf8");
-        await rename(tmp, path);
+        await this.flushPage(index, pagesWritten, pendingHits);
+        pendingHits = [];
       }
 
       this.stats.pages += 1;
       this.stats.messagesScanned += keptCount;
-      this.stats.messagesMatched += hits.length;
+      this.stats.messagesMatched += batchMatched;
 
       if (oldest <= lo || batch.length < 100) break;
       before = oldest;
     }
 
     if (this.stopSignal.isSet() || this.fatal) return;
+    if (pendingHits.length > 0) {
+      pagesWritten += 1;
+      await this.flushPage(index, pagesWritten, pendingHits);
+      pendingHits = [];
+    }
+
     const doneFile = this.donePath(index);
     const doneTmp = `${doneFile}.tmp`;
     await writeFile(
@@ -326,14 +367,11 @@ export class Crawler {
       try {
         await this.runRange(item.index, item.lo, item.hi);
       } catch (err) {
-        if (this.stopSignal.isSet()) return;
+        if (this.stopSignal.isSet() || this.fatal) return;
         if (err instanceof DiscordError && [401, 403, 404].includes(err.status)) {
-          if (!this.fatal) {
-            this.stats.errors.push(
-              `range ${item.index} (${item.lo}-${item.hi}) failed: ${err.message}`
-            );
-            this.fatal = true;
-          }
+          this.fatal = true;
+          this.fatalController.abort(err);
+          await this.recordError(item.index, item.lo, item.hi, err);
           return;
         }
         await this.recordError(item.index, item.lo, item.hi, err);
@@ -342,27 +380,52 @@ export class Crawler {
   }
 
   private async seedFromMarkers(): Promise<void> {
-    let seededPages = 0;
-    for (let index = 0; index < this.ranges.length; index += 1) {
-      const path = this.donePath(index);
-      if (!(await exists(path))) continue;
-      try {
-        const marker = JSON.parse(await readFile(path, "utf8")) as {
-          pages?: number;
-          scanned?: number;
-          matched?: number;
-        };
-        const pages = Number(marker.pages ?? 0);
-        seededPages += pages;
-        this.stats.pages += pages;
-        this.stats.messagesScanned += Number(marker.scanned ?? 0);
-        this.stats.messagesMatched += Number(marker.matched ?? 0);
-        this.completedRanges.add(index);
-      } catch {
-        // Remove corrupt marker so the range is actually retried.
-        await rm(path, { force: true });
+    let entries: string[];
+    try {
+      entries = await readdir(this.doneDir);
+    } catch {
+      return;
+    }
+    const tmpFiles: string[] = [];
+    const doneEntries: Array<{ index: number; path: string }> = [];
+    for (const name of entries) {
+      if (name.endsWith(".tmp")) {
+        tmpFiles.push(name);
+        continue;
+      }
+      const match = /^(\d+)\.done$/.exec(name);
+      if (!match) continue;
+      const index = Number(match[1]);
+      if (index >= 0 && index < this.ranges.length) {
+        doneEntries.push({ index, path: join(this.doneDir, name) });
       }
     }
+    if (tmpFiles.length > 0) {
+      await Promise.all(
+        tmpFiles.map((name) => rm(join(this.doneDir, name), { force: true }))
+      );
+    }
+    let seededPages = 0;
+    await Promise.all(
+      doneEntries.map(async ({ index, path }) => {
+        try {
+          const marker = JSON.parse(await readFile(path, "utf8")) as {
+            pages?: number;
+            scanned?: number;
+            matched?: number;
+          };
+          const pages = Number(marker.pages ?? 0);
+          seededPages += pages;
+          this.stats.pages += pages;
+          this.stats.messagesScanned += Number(marker.scanned ?? 0);
+          this.stats.messagesMatched += Number(marker.matched ?? 0);
+          this.completedRanges.add(index);
+        } catch {
+          // Remove corrupt marker so the range is actually retried.
+          await rm(path, { force: true });
+        }
+      })
+    );
     this.stats.pagesSeeded = seededPages;
     this.stats.rangesDone = this.completedRanges.size;
   }
@@ -379,6 +442,7 @@ export class Crawler {
     await mkdir(this.pagesDir, { recursive: true });
     await mkdir(this.doneDir, { recursive: true });
     await this.seedFromMarkers();
+    await this.cleanIncompletePages();
 
     const queue: WorkItem[] = [];
     for (let index = 0; index < this.ranges.length; index += 1) {

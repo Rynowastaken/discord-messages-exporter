@@ -6,7 +6,7 @@
  * palette plus an optional background image with its own brightness and blur.
  */
 import { randomBytes } from "node:crypto";
-import { access, mkdir, readFile, rename, rm, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, readFile, rename, rm, stat, unlink, writeFile } from "node:fs/promises";
 import { constants } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
@@ -246,6 +246,31 @@ function parseBackgroundDataUrl(value: string): {
     throw new Error("The background image is too large. Use one under 8 MB.");
   }
   return { bytes, contentType };
+}
+
+export interface BackgroundInfo {
+  path: string;
+  contentType: string;
+  updatedAt: string;
+  size: number;
+  mtimeMs: number;
+}
+
+export async function getBackgroundInfo(): Promise<BackgroundInfo | null> {
+  if (!settings.background) return null;
+  try {
+    const info = await stat(BACKGROUND_PATH);
+    if (!info.isFile() || !info.size) return null;
+    return {
+      path: BACKGROUND_PATH,
+      contentType: settings.background.content_type,
+      updatedAt: settings.background.updated_at,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export async function readBackground(): Promise<{

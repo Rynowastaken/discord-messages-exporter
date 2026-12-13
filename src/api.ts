@@ -20,6 +20,8 @@ export const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+const MAX_RATE_LIMIT_RETRIES = 40;
+
 export interface DiscordUser {
   id: string;
   username?: string;
@@ -202,10 +204,11 @@ export interface DiscordClientOptions {
 }
 
 export class DiscordClient {
-  private readonly token: string;
+  readonly #token: string;
   private readonly prefix: string;
   private readonly timeoutMs: number;
   private readonly maxRetries: number;
+  private readonly maxRateLimitRetries = MAX_RATE_LIMIT_RETRIES;
   private readonly userAgent: string;
   private readonly limiter: RateLimiter;
   private readonly routeToBucket = new Map<string, string>();
@@ -216,7 +219,7 @@ export class DiscordClient {
 
   constructor(token: string, options: DiscordClientOptions = {}) {
     if (!token) throw new Error("a Discord token is required");
-    this.token = token;
+    this.#token = token;
     this.prefix = options.isBot ? "Bot " : "";
     this.timeoutMs = (options.timeout ?? 45) * 1000;
     this.maxRetries = options.maxRetries ?? 12;
@@ -227,7 +230,7 @@ export class DiscordClient {
 
   private headers(): Record<string, string> {
     return {
-      Authorization: `${this.prefix}${this.token}`,
+      Authorization: `${this.prefix}${this.#token}`,
       "User-Agent": this.userAgent,
       Accept: "*/*",
     };
@@ -237,23 +240,29 @@ export class DiscordClient {
     routeKey: string,
     signal?: AbortSignal
   ): Promise<void> {
+    let paced = false;
     for (;;) {
       const now = performance.now();
       let waitMs = this.globalResetAt - now;
-      const bucketId = this.routeToBucket.get(routeKey);
-      if (bucketId) {
-        const state = this.buckets.get(bucketId);
-        if (state && state.remaining <= 0 && state.resetAt > now) {
-          waitMs = Math.max(waitMs, state.resetAt - now);
-        }
+      const bucketKey = this.routeToBucket.get(routeKey);
+      const state = bucketKey ? this.buckets.get(bucketKey) : undefined;
+      if (state && state.remaining <= 0 && state.resetAt > now) {
+        waitMs = Math.max(waitMs, state.resetAt - now);
       }
       if (waitMs > 0) {
         await sleep(waitMs, signal);
         continue;
       }
+      if (!paced) {
+        await this.limiter.wait(signal);
+        paced = true;
+        continue;
+      }
+      if (state && state.remaining > 0) {
+        state.remaining -= 1;
+      }
       break;
     }
-    await this.limiter.wait(signal);
   }
 
   private updateBucketHeaders(routeKey: string, headers: Headers): void {
@@ -266,15 +275,16 @@ export class DiscordClient {
     if (!Number.isFinite(remaining) || !Number.isFinite(resetAfterSec)) return;
     const now = performance.now();
     const resetAt = now + resetAfterSec * 1000 + 50;
-    this.routeToBucket.set(routeKey, bucketId);
-    const existing = this.buckets.get(bucketId);
+    const bucketKey = `${routeKey}:${bucketId}`;
+    this.routeToBucket.set(routeKey, bucketKey);
+    const existing = this.buckets.get(bucketKey);
     if (existing && existing.remaining <= 0 && existing.resetAt > now) {
       if (remaining <= 0 && resetAt > existing.resetAt) {
-        this.buckets.set(bucketId, { remaining: 0, resetAt });
+        this.buckets.set(bucketKey, { remaining: 0, resetAt });
       }
       return;
     }
-    this.buckets.set(bucketId, { remaining, resetAt });
+    this.buckets.set(bucketKey, { remaining, resetAt });
   }
 
   async get<T>(
@@ -292,7 +302,9 @@ export class DiscordClient {
     const externalSignal = options.signal;
 
     let lastError: string | null = null;
-    for (let attempt = 0; attempt < this.maxRetries; attempt += 1) {
+    let errorAttempt = 0;
+    let rateLimitAttempt = 0;
+    for (;;) {
       if (externalSignal?.aborted) {
         throw externalSignal.reason instanceof Error
           ? externalSignal.reason
@@ -313,7 +325,16 @@ export class DiscordClient {
           // Discord returns 202 while building a channel/guild search index.
           lastError = "HTTP 202";
           const body = await response.text();
-          const delayMs = this.retryAfter(body, response.headers, attempt) * 1000;
+          rateLimitAttempt += 1;
+          if (rateLimitAttempt >= this.maxRateLimitRetries) {
+            throw new DiscordError(
+              0,
+              `gave up after ${rateLimitAttempt} rate-limit attempts: ${lastError}`,
+              url.toString()
+            );
+          }
+          const delayMs =
+            this.retryAfter(body, response.headers, rateLimitAttempt - 1) * 1000;
           await sleep(delayMs, externalSignal);
           continue;
         }
@@ -326,33 +347,49 @@ export class DiscordClient {
         if (response.status === 429) {
           this.rateLimited += 1;
           lastError = "HTTP 429";
-          const delayMs = this.retryAfter(body, response.headers, attempt) * 1000;
+          rateLimitAttempt += 1;
+          const delayMs =
+            this.retryAfter(body, response.headers, rateLimitAttempt - 1) * 1000;
           const until = performance.now() + delayMs;
+          const headerBucket = response.headers.get("x-ratelimit-bucket");
           const isGlobal =
             response.headers.get("x-ratelimit-global") === "true" ||
             this.isGlobalRateLimit(body);
-          this.limiter.onRateLimit(delayMs);
+          if (isGlobal || !headerBucket) {
+            this.limiter.onRateLimit(delayMs);
+          }
           if (isGlobal) {
             this.globalResetAt = Math.max(this.globalResetAt, until);
             this.limiter.pauseUntil(until);
           } else {
-            const bucketId =
-              response.headers.get("x-ratelimit-bucket") ??
-              this.routeToBucket.get(routeKey) ??
-              routeKey;
-            this.routeToBucket.set(routeKey, bucketId);
-            const existing = this.buckets.get(bucketId);
-            this.buckets.set(bucketId, {
+            const bucketKey = headerBucket
+              ? `${routeKey}:${headerBucket}`
+              : (this.routeToBucket.get(routeKey) ?? routeKey);
+            this.routeToBucket.set(routeKey, bucketKey);
+            const existing = this.buckets.get(bucketKey);
+            this.buckets.set(bucketKey, {
               remaining: 0,
               resetAt: Math.max(existing?.resetAt ?? 0, until),
             });
+          }
+          if (rateLimitAttempt >= this.maxRateLimitRetries) {
+            throw new DiscordError(
+              0,
+              `gave up after ${rateLimitAttempt} rate-limit attempts: ${lastError}`,
+              url.toString()
+            );
           }
           await sleep(delayMs, externalSignal);
           continue;
         }
         if ([500, 502, 503, 504].includes(response.status)) {
           lastError = `HTTP ${response.status}`;
-          await sleep(backoffWithJitter(attempt, 1000, 30_000), externalSignal);
+          errorAttempt += 1;
+          if (errorAttempt >= this.maxRetries) break;
+          await sleep(
+            backoffWithJitter(errorAttempt - 1, 1000, 30_000),
+            externalSignal
+          );
           continue;
         }
         throw new DiscordError(response.status, body, url.toString());
@@ -360,7 +397,12 @@ export class DiscordClient {
         if (err instanceof DiscordError) throw err;
         if (externalSignal?.aborted) throw err;
         lastError = err instanceof Error ? err.message : String(err);
-        await sleep(backoffWithJitter(attempt, 750, 20_000), externalSignal);
+        errorAttempt += 1;
+        if (errorAttempt >= this.maxRetries) break;
+        await sleep(
+          backoffWithJitter(errorAttempt - 1, 750, 20_000),
+          externalSignal
+        );
       }
     }
     throw new DiscordError(

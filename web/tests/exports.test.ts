@@ -520,8 +520,10 @@ interface CheckpointFixtureMessage {
     username: string;
     global_name?: string | null;
     avatar_url?: string | null;
+    bot?: boolean;
   };
   channel_id?: string;
+  edited_timestamp?: string | null;
   message_reference?: { message_id?: string } | null;
   attachments?: Array<{
     id: string;
@@ -533,6 +535,11 @@ interface CheckpointFixtureMessage {
     emoji: { id?: string | null; name: string };
     count: number;
   }>;
+  sticker_items?: Array<{
+    id: string;
+    name?: string;
+    format_type?: number;
+  }>;
 }
 
 describe("queryCheckpoint", () => {
@@ -543,7 +550,10 @@ describe("queryCheckpoint", () => {
 
   async function createCheckpointExport(
     name: string,
-    messages: CheckpointFixtureMessage[]
+    messages: CheckpointFixtureMessage[],
+    channels: Array<{ id: string; name: string; status: string }> = [
+      { id: "c1", name: "general", status: "done" },
+    ]
   ): Promise<string> {
     counter += 1;
     const jobName = `cp-${counter}-${name}`;
@@ -553,7 +563,7 @@ describe("queryCheckpoint", () => {
       export_metadata: {
         mode: "server",
         guild: { id: "900", name: "Checkpoint Test Guild" },
-        channels: [{ id: "c1", name: "general", status: "done" }],
+        channels,
         target_user_id: null,
       },
       messages: messages.map((m) => ({
@@ -565,14 +575,16 @@ describe("queryCheckpoint", () => {
           username: m.author.username,
           global_name: m.author.global_name ?? null,
           avatar_url: m.author.avatar_url ?? null,
+          bot: m.author.bot ?? false,
         },
         content: m.content,
         attachments: m.attachments ?? [],
         reactions: m.reactions ?? [],
-        edited_timestamp: null,
+        edited_timestamp: m.edited_timestamp ?? null,
         message_reference: m.message_reference ?? null,
         referenced_message: null,
         embeds: [],
+        sticker_items: m.sticker_items ?? [],
         stickers: [],
       })),
     };
@@ -841,4 +853,460 @@ describe("queryCheckpoint", () => {
     assert.ok(cached1);
     assert.strictEqual(cached1, cached2);
   });
+test("Area 3 optimizations: pagination, FTS count, median accuracy, duplicate guards, and ensureIndexed cache invalidation", async () => {
+    const alice = { id: "u1", username: "alice", global_name: "Alice" };
+    const bob = { id: "u2", username: "bob", global_name: "Bob" };
+
+    // Odd count (5 messages) with varied lengths: 1, 3, 7, 15, 31 -> exact median = 7
+    const jobName = "opt-suite";
+    const jobDir = join(runsDir, jobName);
+    await mkdir(jobDir, { recursive: true });
+    const sourceFile = join(jobDir, "messages.json");
+    const payload = {
+      export_metadata: {
+        mode: "server",
+        guild: { id: "901", name: "Opt Guild" },
+        channels: [{ id: "c1", name: "general", status: "done" }],
+      },
+      messages: [
+        {
+          id: "m1",
+          channel_id: "c1",
+          timestamp: "2026-02-01T10:00:00Z",
+          author: alice,
+          content: "a",
+          attachments: [
+            { id: "dup-att", filename: "a.png", content_type: "image/png" },
+            { id: "dup-att", filename: "a.png", content_type: "image/png" },
+          ],
+          reactions: [],
+        },
+        {
+          id: "m2",
+          channel_id: "c1",
+          timestamp: "2026-02-01T10:01:00Z",
+          author: bob,
+          content: "foo",
+          attachments: [],
+          reactions: [{ emoji: { name: "🔥" }, count: 2 }],
+        },
+        // Duplicate message ID m2 should cleanly replace without breaking deferred unique indexes
+        {
+          id: "m2",
+          channel_id: "c1",
+          timestamp: "2026-02-01T10:01:00Z",
+          author: bob,
+          content: "bar",
+          attachments: [],
+          reactions: [{ emoji: { name: "👍" }, count: 4 }],
+        },
+        {
+          id: "m3",
+          channel_id: "c1",
+          timestamp: "2026-02-01T10:02:00Z",
+          author: alice,
+          content: "hello 7",
+          attachments: [],
+          reactions: [],
+        },
+        {
+          id: "m4",
+          channel_id: "c1",
+          timestamp: "2026-02-01T10:03:00Z",
+          author: bob,
+          content: "hello fifteen!!",
+          attachments: [],
+          reactions: [],
+        },
+        {
+          id: "m5",
+          channel_id: "c1",
+          timestamp: "2026-02-01T10:04:00Z",
+          author: alice,
+          content: "hello thirty one characters now",
+          attachments: [],
+          reactions: [],
+        },
+      ],
+    };
+    await writeFile(sourceFile, JSON.stringify(payload, null, 2), "utf8");
+    await refreshExports();
+    const id = `job-${jobName}`;
+    await ensureIndexed(id);
+    await waitFor(() => getExport(id)?.status === "ready");
+    assert.equal(getExport(id)?.message_count, 5);
+
+    // Unfiltered pagination (uses record.message_count)
+    const p1 = queryMessages(id, {}, 0, 2, "asc");
+    assert.ok(p1);
+    assert.equal(p1.total, 5);
+    assert.equal(p1.has_more, true);
+    assert.deepEqual(
+      p1.messages.map((m) => m.id),
+      ["m1", "m2"]
+    );
+    assert.deepEqual(p1.messages[1].reactions, [
+      { emoji: "👍", emoji_id: null, count: 4 },
+    ]);
+
+    const p2 = queryMessages(id, {}, 2, 2, "asc");
+    assert.ok(p2);
+    assert.equal(p2.total, 5);
+    assert.equal(p2.has_more, true);
+    assert.deepEqual(
+      p2.messages.map((m) => m.id),
+      ["m3", "m4"]
+    );
+
+    // Sole FTS search with small limit (hits sole-FTS COUNT(*) + countCache)
+    const ftsPage1 = queryMessages(id, { q: "hello" }, 0, 2, "asc");
+    assert.ok(ftsPage1);
+    assert.equal(ftsPage1.total, 3);
+    assert.equal(ftsPage1.has_more, true);
+    const ftsPage2 = queryMessages(id, { q: "hello" }, 2, 2, "asc");
+    assert.ok(ftsPage2);
+    assert.equal(ftsPage2.total, 3);
+    assert.equal(ftsPage2.has_more, false);
+    assert.equal(ftsPage2.messages[0]?.id, "m5");
+
+    // Filtered query with offset=0 and rows.length < limit skips COUNT(*)
+    const authorFiltered = queryMessages(id, { author: "u2" }, 0, 10, "asc");
+    assert.ok(authorFiltered);
+    assert.equal(authorFiltered.total, 2);
+    assert.equal(authorFiltered.has_more, false);
+
+    // >32 FTS tokens are safely capped without SQLite error
+    const manyTokens = Array.from({ length: 40 }, () => "hello").join(" ");
+    const cappedFts = queryMessages(id, { q: manyTokens }, 0, 10, "asc");
+    assert.ok(cappedFts);
+    assert.equal(cappedFts.total, 3);
+
+    // Histogram median accuracy: odd (5 -> 7) and filtered even (2 -> lengths 3 and 15 -> index 1 = 15)
+    const facets = queryFacets(id);
+    assert.ok(facets);
+    const statsAll = queryStats(id, {});
+    assert.ok(statsAll);
+    assert.equal(statsAll.median_length, 7);
+    assert.equal(statsAll.top_authors[0]?.id, "u1");
+    const statsBob = queryStats(id, { author: "u2" });
+    assert.ok(statsBob);
+    assert.equal(statsBob.median_length, 15);
+
+    // ensureIndexed cache invalidation when source file changes on disk
+    const beforeMod = getExport(id)?.modified_at;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+    payload.messages.push({
+      id: "m6",
+      channel_id: "c1",
+      timestamp: "2026-02-01T10:05:00Z",
+      author: bob,
+      content: "hello brand new sixth message!",
+      attachments: [],
+      reactions: [],
+    });
+    await writeFile(sourceFile, JSON.stringify(payload, null, 2), "utf8");
+    await ensureIndexed(id);
+    await waitFor(
+      () =>
+        getExport(id)?.status === "ready" &&
+        getExport(id)?.message_count === 6
+    );
+    assert.notEqual(getExport(id)?.modified_at, beforeMod);
+    assert.equal(queryStats(id, {})?.total, 6);
+    assert.equal(queryMessages(id, { q: "hello" }, 0, 2, "asc")?.total, 4);
+  });
+
+  test("computes Checkpoint storytelling analytics: superlatives, dynamics, time_records, content_gems, social_extras, extras, and empty-year defaults", async () => {
+    const alice = { id: "u1", username: "alice", global_name: "Alice" };
+    const bob = { id: "u2", username: "bob", global_name: "Bob" };
+    const cara = { id: "u3", username: "cara", global_name: "Cara" };
+    const dave = { id: "u4", username: "dave", global_name: "Dave" };
+    const bot = { id: "u_bot", username: "helperbot", global_name: "HelperBot", bot: true };
+
+    const messages: CheckpointFixtureMessage[] = [
+      // Saturday 2026-07-04 01:00 UTC — Alice night owl + question + caps + reaction magnet + distinctive word "espresso"
+      {
+        id: "101",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:00:00Z",
+        author: alice,
+        content: "HELLO EVERYONE WHO WANTS ESPRESSO?",
+        reactions: [
+          { emoji: { name: "☕" }, count: 8 },
+          { emoji: { name: "🔥" }, count: 4 },
+        ],
+      },
+      // Bob fast reply (20s) + ping-pong with Alice + lol laugh
+      {
+        id: "102",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:00:20Z",
+        author: bob,
+        content: "lol",
+        message_reference: { message_id: "101" },
+      },
+      {
+        id: "103",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:00:40Z",
+        author: alice,
+        content: "espresso time?",
+        message_reference: { message_id: "102" },
+      },
+      {
+        id: "104",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:00:55Z",
+        author: bob,
+        content: "lmao yes",
+        message_reference: { message_id: "103" },
+      },
+      // Alice monologue (4 consecutive messages) + double texts + edited
+      {
+        id: "105",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:02:00Z",
+        author: alice,
+        content: "espresso beans are roasted fresh",
+        edited_timestamp: "2026-07-04T01:02:05Z",
+      },
+      {
+        id: "106",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:02:30Z",
+        author: alice,
+        content: "espresso grind size matters a lot",
+      },
+      {
+        id: "107",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:03:00Z",
+        author: alice,
+        content: "espresso crema looks awesome?",
+      },
+      {
+        id: "108",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:03:30Z",
+        author: alice,
+        content: "WAIT FOR ME PLEASE",
+      },
+      // Bot with extreme caps, reactions, and stickers — MUST be excluded from superlatives, dynamics, cliques
+      {
+        id: "109",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:04:00Z",
+        author: bot,
+        content: "SYSTEM ALERT BOT MESSAGE????",
+        reactions: [{ emoji: { name: "🤖" }, count: 2 }],
+        sticker_items: [{ id: "st1", name: "BotWave", format_type: 1 }],
+      },
+      {
+        id: "110",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:04:10Z",
+        author: bot,
+        content: "ANOTHER BOT ALERT????",
+        sticker_items: [{ id: "st2", name: "BotWave2", format_type: 1 }],
+      },
+      {
+        id: "111",
+        channel_id: "c1",
+        timestamp: "2026-07-04T01:04:20Z",
+        author: bot,
+        content: "THIRD BOT ALERT????",
+        sticker_items: [{ id: "st3", name: "BotWave3", format_type: 1 }],
+      },
+      // 8-hour silence revival on Saturday 2026-07-04 09:30 UTC by Cara (ghost-reviver)
+      {
+        id: "112",
+        channel_id: "c1",
+        timestamp: "2026-07-04T09:30:00Z",
+        author: cara,
+        content: "anyone awake after that long silence? check https://example.com/news",
+        sticker_items: [{ id: "st4", name: "Hi", format_type: 1 }],
+      },
+      // Sunday 2026-07-05 — Bob one-word sniper & reply
+      {
+        id: "113",
+        channel_id: "c1",
+        timestamp: "2026-07-05T06:00:00Z",
+        author: cara,
+        content: "good morning crew, here is a very long thoughtful paragraph about our weekend plans and projects",
+        attachments: [{ id: "att1", filename: "plan.png", content_type: "image/png" }],
+      },
+      {
+        id: "114",
+        channel_id: "c1",
+        timestamp: "2026-07-05T06:00:15Z",
+        author: bob,
+        content: "yep",
+        message_reference: { message_id: "113" },
+      },
+      {
+        id: "115",
+        channel_id: "c1",
+        timestamp: "2026-07-05T06:01:00Z",
+        author: cara,
+        content: "another long early morning update with https://example.com/guide",
+      },
+      // Monday 2026-07-06 — 3-day streak (July 4, 5, 6), plus Cara one-sided crush on Alice (3 replies to Alice, 0 back)
+      {
+        id: "116",
+        channel_id: "c2",
+        timestamp: "2026-07-06T12:00:00Z",
+        author: cara,
+        content: "pinging alice 1",
+        message_reference: { message_id: "101" },
+      },
+      {
+        id: "117",
+        channel_id: "c2",
+        timestamp: "2026-07-06T12:01:00Z",
+        author: cara,
+        content: "pinging alice 2",
+        message_reference: { message_id: "103" },
+      },
+      {
+        id: "118",
+        channel_id: "c2",
+        timestamp: "2026-07-06T12:02:00Z",
+        author: cara,
+        content: "pinging alice 3",
+        message_reference: { message_id: "105" },
+      },
+      // Dave only has 1 message (below min sample guard of 3) — must NOT win caps-shouter
+      {
+        id: "119",
+        channel_id: "c2",
+        timestamp: "2026-07-06T13:00:00Z",
+        author: dave,
+        content: "DRIVEBY ALL CAPS MESSAGE",
+      },
+    ];
+
+    const id = await createCheckpointExport("storytelling", messages, [
+      { id: "c1", name: "general", status: "done" },
+      { id: "c2", name: "coffee-club", status: "done" },
+    ]);
+
+    const cp = queryCheckpoint(id, { year: 2026 });
+    assert.ok(cp);
+
+    // 1. Superlatives: bot excluded, drive-by Dave (< minSample) excluded
+    assert.ok(cp.superlatives && cp.superlatives.length > 0);
+    assert.equal(
+      cp.superlatives.some((s) => s.winner.id === "u_bot"),
+      false
+    );
+    assert.equal(
+      cp.superlatives.some((s) => s.winner.id === "u4"),
+      false
+    );
+    const capsWinner = cp.superlatives.find((s) => s.id === "caps-shouter");
+    assert.equal(capsWinner?.winner.id, "u1");
+    const ghostWinner = cp.superlatives.find((s) => s.id === "ghost-reviver");
+    assert.equal(ghostWinner?.winner.id, "u3");
+    const reactionWinner = cp.superlatives.find((s) => s.id === "reaction-magnet");
+    assert.equal(reactionWinner?.winner.id, "u1");
+
+    // 2. Dynamics
+    assert.ok(cp.dynamics);
+    assert.ok(cp.dynamics.conversation_starters.length > 0);
+    assert.ok(cp.dynamics.conversation_closers.length > 0);
+    assert.equal(
+      cp.dynamics.conversation_starters.some((s) => s.author.id === "u_bot"),
+      false
+    );
+    assert.equal(cp.dynamics.silence_breakers[0]?.author.id, "u3");
+    assert.ok(cp.dynamics.silence_breakers[0].revivals >= 1);
+    assert.ok(cp.dynamics.silence_breakers[0].longest_gap_sec >= 21600);
+    assert.equal(cp.dynamics.longest_monologue?.author.id, "u1");
+    assert.equal(cp.dynamics.longest_monologue?.streak_count, 4);
+    assert.equal(cp.dynamics.longest_monologue?.channel_name, "general");
+    assert.ok(cp.dynamics.ping_pong_pairs.length >= 1);
+    assert.equal(cp.dynamics.ping_pong_pairs[0].exchanges, 4);
+    assert.ok(cp.dynamics.fastest_responders.length >= 1);
+    assert.equal(cp.dynamics.fastest_responders[0].author.id, "u2");
+    assert.ok(cp.dynamics.avg_burst_length > 1);
+
+    // 3. Time records
+    assert.ok(cp.time_records);
+    assert.equal(cp.time_records.midnight_to_5am_count, 11);
+    assert.ok(cp.time_records.midnight_to_5am_share > 0.5);
+    assert.equal(cp.time_records.weekend_persona, "weekend-warrior");
+    assert.ok(cp.time_records.weekend_share > 0.7);
+    assert.equal(cp.time_records.peak_single_hour?.hour_bucket, "2026-07-04 01:00");
+    assert.equal(cp.time_records.peak_single_hour?.count, 11);
+    assert.equal(cp.time_records.peak_single_hour?.top_channel, "general");
+    assert.deepEqual(cp.time_records.longest_streak_range, {
+      start: "2026-07-04",
+      end: "2026-07-06",
+      days: 3,
+    });
+    assert.ok(cp.time_records.peak_single_day_vs_avg >= 1);
+    assert.ok(cp.time_records.active_day_coverage > 0);
+
+    // 4. Content gems
+    assert.ok(cp.content_gems);
+    assert.equal(cp.content_gems.most_reacted?.id, "101");
+    assert.equal(cp.content_gems.most_reacted?.reaction_count, 12);
+    assert.equal(cp.content_gems.most_reacted?.top_reactions[0]?.emoji, "☕");
+    assert.equal(cp.content_gems.laugh_signature?.style, "lol-lmao");
+    assert.equal(cp.content_gems.laugh_signature?.count, 2);
+    assert.ok(cp.content_gems.question_rate > 0);
+    assert.ok(cp.content_gems.caps_rate > 0);
+    assert.ok(cp.content_gems.one_word_rate > 0);
+    assert.ok(cp.content_gems.double_text_rate > 0);
+
+    // Author focus distinctive_words (Alice's signature word "espresso" has lift > 1)
+    const aliceCp = queryCheckpoint(id, { year: 2026, author: "u1" });
+    assert.ok(aliceCp?.content_gems);
+    const espresso = aliceCp.content_gems.distinctive_words.find(
+      (w) => w.word === "espresso"
+    );
+    assert.ok(espresso);
+    assert.ok(espresso.lift > 1);
+
+    // 5. Social extras
+    assert.ok(cp.social_extras);
+    assert.equal(cp.social_extras.inseparable_duos.length, 1);
+    assert.equal(cp.social_extras.inseparable_duos[0].total, 3);
+    assert.equal(cp.social_extras.one_sided_crushes.length, 1);
+    assert.equal(cp.social_extras.one_sided_crushes[0].primary.id, "u3");
+    assert.equal(cp.social_extras.one_sided_crushes[0].partner.id, "u1");
+    assert.equal(cp.social_extras.one_sided_crushes[0].reciprocity, 0);
+    assert.equal(cp.social_extras.channel_cliques.length, 2);
+    assert.equal(
+      cp.social_extras.channel_cliques[0].regulars.some((r) => r.id === "u_bot"),
+      false
+    );
+    assert.ok(cp.social_extras.channel_cliques[0].concentration > 0.5);
+
+    // 6. Extras (chronotype, chat_dna, cursed_hours, milestones)
+    assert.ok(cp.extras);
+    assert.equal(cp.extras.chronotype.hourly_24.length, 24);
+    assert.equal(cp.extras.chronotype.id, "vampire-shift");
+    assert.equal(cp.extras.cursed_hours.most_chaotic_minute_pace, 4);
+    assert.match(cp.extras.cursed_hours.sleep_window, /^\d{2}:00–\d{2}:00$/);
+    assert.ok(cp.extras.chat_dna.nocturnal > 0 && cp.extras.chat_dna.nocturnal <= 100);
+    assert.equal(cp.extras.milestones.length, 1);
+    assert.equal(cp.extras.milestones[0].threshold, 1);
+    assert.equal(cp.extras.milestones[0].message.id, "101");
+
+    // 7. Empty-year graceful handling
+    const emptyCp = queryCheckpoint(id, { year: 2019 });
+    assert.ok(emptyCp);
+    assert.deepEqual(emptyCp.superlatives, []);
+    assert.deepEqual(emptyCp.dynamics?.conversation_starters, []);
+    assert.equal(emptyCp.dynamics?.longest_monologue, null);
+    assert.equal(emptyCp.time_records?.peak_single_hour, null);
+    assert.equal(emptyCp.time_records?.longest_streak_range, null);
+    assert.equal(emptyCp.content_gems?.most_reacted, null);
+    assert.equal(emptyCp.content_gems?.laugh_signature, null);
+    assert.deepEqual(emptyCp.social_extras?.channel_cliques, []);
+    assert.deepEqual(emptyCp.extras?.milestones, []);
+    assert.equal(emptyCp.extras?.chronotype.hourly_24.length, 24);
+  });
 });
+

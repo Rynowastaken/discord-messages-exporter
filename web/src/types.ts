@@ -698,6 +698,175 @@ export interface CheckpointRelationGraph {
   total_replies: number;
 }
 
+export type CheckpointSuperlativeId =
+  | "night-owl"
+  | "early-bird"
+  | "novelist"
+  | "one-word-sniper"
+  | "question-machine"
+  | "caps-shouter"
+  | "reaction-magnet"
+  | "link-curator"
+  | "media-hoarder"
+  | "ghost-reviver"
+  | "edit-perfectionist"
+  | "sticker-goblin";
+
+export interface CheckpointSuperlative {
+  id: CheckpointSuperlativeId;
+  title: string;
+  tagline: string;
+  winner: CheckpointAuthor;
+  metric_label: string;
+  metric_value: number;
+  sample_size: number;
+}
+
+export interface CheckpointPingPongPair {
+  primary: CheckpointAuthor;
+  partner: CheckpointAuthor;
+  exchanges: number;
+  median_reply_sec: number;
+}
+
+export interface CheckpointMonologueRecord {
+  author: CheckpointAuthor;
+  channel_id: string | null;
+  channel_name: string | null;
+  streak_count: number;
+  started_at: string;
+  ended_at: string;
+}
+
+export interface CheckpointSilenceBreaker {
+  author: CheckpointAuthor;
+  revivals: number;
+  longest_gap_sec: number;
+}
+
+export interface CheckpointDynamics {
+  conversation_starters: Array<{ author: CheckpointAuthor; count: number }>;
+  conversation_closers: Array<{ author: CheckpointAuthor; count: number }>;
+  silence_breakers: CheckpointSilenceBreaker[];
+  fastest_responders: Array<{
+    author: CheckpointAuthor;
+    median_reply_sec: number;
+    replies: number;
+  }>;
+  ping_pong_pairs: CheckpointPingPongPair[];
+  longest_monologue: CheckpointMonologueRecord | null;
+  avg_burst_length: number;
+}
+
+export interface CheckpointPeakHourRecord {
+  hour_bucket: string;
+  count: number;
+  top_channel: string | null;
+}
+
+export interface CheckpointTimeRecords {
+  midnight_to_5am_count: number;
+  midnight_to_5am_share: number;
+  weekend_share: number;
+  weekday_share: number;
+  weekend_persona: "weekend-warrior" | "weekday-grinder" | "always-on";
+  peak_single_hour: CheckpointPeakHourRecord | null;
+  peak_single_day_vs_avg: number;
+  active_day_coverage: number;
+  longest_streak_range: { start: string; end: string; days: number } | null;
+}
+
+export interface CheckpointReactedMessage extends CheckpointHighlightMessage {
+  reaction_count: number;
+  top_reactions: Array<{
+    emoji: string;
+    emoji_id: string | null;
+    count: number;
+  }>;
+}
+
+export interface CheckpointDistinctiveWord {
+  word: string;
+  count: number;
+  lift: number;
+}
+
+export interface CheckpointLaughSignature {
+  style:
+    | "lol-lmao"
+    | "haha"
+    | "cjk-laugh"
+    | "emoji-laugh"
+    | "skull-dead"
+    | "stoic";
+  label: string;
+  count: number;
+  rate: number;
+}
+
+export interface CheckpointContentGems {
+  most_reacted: CheckpointReactedMessage | null;
+  distinctive_words: CheckpointDistinctiveWord[];
+  laugh_signature: CheckpointLaughSignature | null;
+  question_rate: number;
+  caps_rate: number;
+  one_word_rate: number;
+  double_text_rate: number;
+}
+
+export interface CheckpointMutualPair {
+  primary: CheckpointAuthor;
+  partner: CheckpointAuthor;
+  sent: number;
+  received: number;
+  total: number;
+  reciprocity: number;
+}
+
+export interface CheckpointChannelClique {
+  channel_id: string;
+  channel_name: string;
+  total_messages: number;
+  regulars: CheckpointAuthor[];
+  concentration: number;
+}
+
+export interface CheckpointSocialExtras {
+  inseparable_duos: CheckpointMutualPair[];
+  one_sided_crushes: CheckpointMutualPair[];
+  channel_cliques: CheckpointChannelClique[];
+}
+
+export interface CheckpointExtras {
+  chronotype: {
+    id:
+      | "dawn-patrol"
+      | "daywalker"
+      | "sunset-crew"
+      | "midnight-goblin"
+      | "vampire-shift";
+    title: string;
+    peak_window: string;
+    hourly_24: number[];
+  };
+  chat_dna: {
+    verbosity: number;
+    nocturnal: number;
+    social: number;
+    expressive: number;
+    multimedia: number;
+  };
+  cursed_hours: {
+    most_chaotic_minute_pace: number;
+    ghost_town_hour: number;
+    sleep_window: string;
+  };
+  milestones: Array<{
+    threshold: number;
+    message: CheckpointHighlightMessage;
+  }>;
+}
+
 export interface CheckpointData {
   year: number | null;
   available_years: number[];
@@ -715,6 +884,12 @@ export interface CheckpointData {
   monthly_series: CheckpointMonthlyPoint[];
   highlights: CheckpointHighlights;
   archetype: CheckpointArchetype | null;
+  superlatives?: CheckpointSuperlative[];
+  dynamics?: CheckpointDynamics;
+  time_records?: CheckpointTimeRecords;
+  content_gems?: CheckpointContentGems;
+  social_extras?: CheckpointSocialExtras;
+  extras?: CheckpointExtras;
 }
 
 export interface ExportCheckpointResponse {

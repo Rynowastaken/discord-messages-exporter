@@ -23,6 +23,7 @@ import { toSnowflake } from "./util.js";
 import type { SlimMessage } from "./schema.js";
 
 const PAGE_PATTERN = /^r(\d+)_(\d+)\.json$/;
+const ID_PREFIX = /^\{"id":"(\d+)"/;
 const WRITE_BUFFER_BYTES = 256 * 1024;
 const MAX_OPEN_MERGE_STREAMS = 128;
 
@@ -45,7 +46,19 @@ class BufferedFileWriter {
     const payload = this.chunks.join("");
     this.chunks = [];
     this.bufferedChars = 0;
-    await this.handle.write(payload);
+    const buf = Buffer.from(payload, "utf8");
+    let offset = 0;
+    while (offset < buf.length) {
+      const { bytesWritten } = await this.handle.write(
+        buf,
+        offset,
+        buf.length - offset
+      );
+      if (bytesWritten === 0) {
+        throw new AssemblyError("short write");
+      }
+      offset += bytesWritten;
+    }
   }
 }
 
@@ -123,7 +136,7 @@ async function* iterMessages(
 
 interface EmitState {
   previousId: bigint;
-  seen: Set<string> | null;
+  keepIds: boolean;
 }
 
 function emit(
@@ -147,9 +160,7 @@ function emit(
   result.attachments += message.attachments?.length ?? 0;
   if (result.total === 0) result.oldestTimestamp = message.timestamp ?? null;
   result.newestTimestamp = message.timestamp ?? null;
-  if (state.seen) {
-    if (state.seen.has(message.id)) result.duplicateIds += 1;
-    state.seen.add(message.id);
+  if (state.keepIds) {
     result.ids.push(messageId);
   }
   state.previousId = messageId;
@@ -179,7 +190,7 @@ export async function assemble(
   const result = emptyResult();
   const state: EmitState = {
     previousId: 0n,
-    seen: options.keepIds ? new Set() : null,
+    keepIds: Boolean(options.keepIds),
   };
   const tmpPath = `${outPath}.tmp`;
   await ensureParent(outPath);
@@ -217,7 +228,7 @@ export async function assembleLines(
   const ranges = await rangeDir(pagesDir);
   if (!ranges.size) throw new AssemblyError(`no page files in ${pagesDir}`);
   const result = emptyResult();
-  const state: EmitState = { previousId: 0n, seen: null };
+  const state: EmitState = { previousId: 0n, keepIds: false };
   const tmpPath = `${outPath}.tmp`;
   await ensureParent(outPath);
   const handle = await open(tmpPath, "w");
@@ -247,17 +258,24 @@ export async function assembleLines(
   return result;
 }
 
-async function* readLines(path: string): AsyncGenerator<SlimMessage> {
+function extractRawLineId(raw: string): bigint {
+  const match = ID_PREFIX.exec(raw);
+  if (match) return toSnowflake(match[1]);
+  const parsed = JSON.parse(raw) as SlimMessage;
+  return toSnowflake(parsed.id ?? "0");
+}
+
+async function* readRawLines(path: string): AsyncGenerator<string> {
   // Split strictly on 0x0a (\n) at the byte level (never node:readline, which
   // splits on U+2028/U+2029 inside JSON strings). 0x0a never appears inside
   // multi-byte UTF-8 sequences.
   const stream = createReadStream(path, { highWaterMark: 256 * 1024 });
   let pending: Buffer[] = [];
-  const decodeLine = (buf: Buffer): SlimMessage | null => {
+  const decodeLine = (buf: Buffer): string | null => {
     const end =
       buf.length > 0 && buf[buf.length - 1] === 0x0d ? buf.length - 1 : buf.length;
     const text = buf.subarray(0, end).toString("utf8").trim();
-    return text ? (JSON.parse(text) as SlimMessage) : null;
+    return text || null;
   };
   try {
     for await (const rawChunk of stream) {
@@ -269,8 +287,8 @@ async function* readLines(path: string): AsyncGenerator<SlimMessage> {
         const slice = chunk.subarray(start, nl);
         const lineBuf = pending.length ? Buffer.concat([...pending, slice]) : slice;
         pending = [];
-        const parsed = decodeLine(lineBuf);
-        if (parsed) yield parsed;
+        const line = decodeLine(lineBuf);
+        if (line) yield line;
         start = nl + 1;
       }
       if (start < chunk.length) {
@@ -278,8 +296,8 @@ async function* readLines(path: string): AsyncGenerator<SlimMessage> {
       }
     }
     if (pending.length) {
-      const parsed = decodeLine(Buffer.concat(pending));
-      if (parsed) yield parsed;
+      const line = decodeLine(Buffer.concat(pending));
+      if (line) yield line;
     }
   } finally {
     stream.destroy();
@@ -288,8 +306,8 @@ async function* readLines(path: string): AsyncGenerator<SlimMessage> {
 
 interface HeapEntry {
   id: bigint;
-  message: SlimMessage;
-  iterator: AsyncGenerator<SlimMessage>;
+  raw: string;
+  iterator: AsyncGenerator<string>;
 }
 
 function less(a: HeapEntry, b: HeapEntry): boolean {
@@ -332,22 +350,23 @@ function heapPop(heap: HeapEntry[]): HeapEntry | undefined {
   return top;
 }
 
-async function mergeToJsonl(paths: string[], outPath: string): Promise<void> {
+async function mergeToJsonl(paths: string[], outPath: string): Promise<number> {
   const heap: HeapEntry[] = [];
-  const iterators: Array<AsyncGenerator<SlimMessage>> = [];
+  const iterators: Array<AsyncGenerator<string>> = [];
   await ensureParent(outPath);
   const handle = await open(outPath, "w");
   const writer = new BufferedFileWriter(handle);
   let previousId = 0n;
+  let duplicateIds = 0;
   try {
     for (const path of paths) {
-      const iterator = readLines(path);
+      const iterator = readRawLines(path);
       iterators.push(iterator);
       const first = await iterator.next();
       if (!first.done) {
         heapPush(heap, {
-          id: toSnowflake(first.value.id ?? "0"),
-          message: first.value,
+          id: extractRawLineId(first.value),
+          raw: first.value,
           iterator,
         });
       }
@@ -357,18 +376,21 @@ async function mergeToJsonl(paths: string[], outPath: string): Promise<void> {
       if (!entry) break;
       if (entry.id !== previousId) {
         previousId = entry.id;
-        await writer.write(JSON.stringify(entry.message) + "\n");
+        await writer.write(entry.raw + "\n");
+      } else {
+        duplicateIds += 1;
       }
       const next = await entry.iterator.next();
       if (!next.done) {
         heapPush(heap, {
-          id: toSnowflake(next.value.id ?? "0"),
-          message: next.value,
+          id: extractRawLineId(next.value),
+          raw: next.value,
           iterator: entry.iterator,
         });
       }
     }
     await writer.flush();
+    return duplicateIds;
   } finally {
     await Promise.all(iterators.map((it) => it.return?.(undefined).catch(() => {})));
     await handle.close().catch(() => {});
@@ -387,6 +409,7 @@ export async function mergeLines(
 ): Promise<AssemblyResult> {
   const tempFiles: string[] = [];
   let inputs = paths;
+  let intermediateDuplicates = 0;
   try {
     let pass = 0;
     while (inputs.length > MAX_OPEN_MERGE_STREAMS) {
@@ -399,7 +422,7 @@ export async function mergeLines(
         }
         const mergedPath = `${outPath}.merge.${pass}.${nextInputs.length}.jsonl`;
         tempFiles.push(mergedPath);
-        await mergeToJsonl(batch, mergedPath);
+        intermediateDuplicates += await mergeToJsonl(batch, mergedPath);
         nextInputs.push(mergedPath);
       }
       inputs = nextInputs;
@@ -407,9 +430,10 @@ export async function mergeLines(
     }
 
     const result = emptyResult();
-    const state: EmitState = { previousId: 0n, seen: null };
+    result.duplicateIds += intermediateDuplicates;
+    const state: EmitState = { previousId: 0n, keepIds: false };
     const heap: HeapEntry[] = [];
-    const iterators: Array<AsyncGenerator<SlimMessage>> = [];
+    const iterators: Array<AsyncGenerator<string>> = [];
 
     const tmpPath = `${outPath}.tmp`;
     await ensureParent(outPath);
@@ -418,13 +442,13 @@ export async function mergeLines(
     let first = true;
     try {
       for (const path of inputs) {
-        const iterator = readLines(path);
+        const iterator = readRawLines(path);
         iterators.push(iterator);
         const head = await iterator.next();
         if (!head.done) {
           heapPush(heap, {
-            id: toSnowflake(head.value.id ?? "0"),
-            message: head.value,
+            id: extractRawLineId(head.value),
+            raw: head.value,
             iterator,
           });
         }
@@ -436,16 +460,17 @@ export async function mergeLines(
         if (entry.id === state.previousId) {
           result.duplicateIds += 1;
         } else {
-          emit(entry.message, result, state, null);
+          const message = JSON.parse(entry.raw) as SlimMessage;
+          emit(message, result, state, null);
           if (!first) await writer.write(",\n");
-          await writer.write("    " + JSON.stringify(entry.message));
+          await writer.write("    " + entry.raw);
           first = false;
         }
         const next = await entry.iterator.next();
         if (!next.done) {
           heapPush(heap, {
-            id: toSnowflake(next.value.id ?? "0"),
-            message: next.value,
+            id: extractRawLineId(next.value),
+            raw: next.value,
             iterator: entry.iterator,
           });
         }

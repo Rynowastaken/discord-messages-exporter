@@ -46,21 +46,44 @@ export class ApiError extends Error {
   }
 }
 
+export function isAbortError(err: unknown): boolean {
+  return (
+    (err instanceof Error ||
+      (typeof DOMException !== "undefined" && err instanceof DOMException)) &&
+    err.name === "AbortError"
+  );
+}
+
 async function request<T>(
   path: string,
   options: RequestInit = {},
   timeoutMs = 60000
 ): Promise<T> {
+  const { signal: externalSignal, headers, ...restOptions } = options;
+  if (externalSignal?.aborted) {
+    throw new DOMException("The operation was aborted.", "AbortError");
+  }
+
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+
+  const onExternalAbort = () => {
+    controller.abort();
+  };
+  externalSignal?.addEventListener("abort", onExternalAbort, { once: true });
+
   try {
     const response = await fetch(path, {
+      ...restOptions,
       headers: {
         "Content-Type": "application/json",
-        ...(options.headers ?? {}),
+        ...(headers ?? {}),
       },
       signal: controller.signal,
-      ...options,
     });
     const data = (await response.json().catch(() => ({}))) as {
       error?: string;
@@ -73,12 +96,16 @@ async function request<T>(
     }
     return data as T;
   } catch (err) {
-    if (err instanceof Error && err.name === "AbortError") {
+    if (isAbortError(err)) {
+      if (externalSignal?.aborted && !timedOut) {
+        throw err;
+      }
       throw new Error("The request timed out. Check the server and try again.");
     }
     throw err;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener("abort", onExternalAbort);
   }
 }
 
@@ -96,10 +123,14 @@ export const api = {
     appearance?: AppearanceSettings;
     background_data_url?: string | null;
   }) =>
-    request<AppSettingsResponse>("/api/settings", {
-      method: "POST",
-      body: JSON.stringify(settings),
-    }, 120000),
+    request<AppSettingsResponse>(
+      "/api/settings",
+      {
+        method: "POST",
+        body: JSON.stringify(settings),
+      },
+      120000
+    ),
   tokenStatus: () => request<TokenStatus>("/api/token"),
   setToken: (token: string, isBot: boolean, remember: boolean) =>
     request<TokenStatus>("/api/token", {
@@ -145,34 +176,41 @@ export const api = {
   logsDownloadUrl: () => "/api/logs",
 
   exports: () => request<ExportsResponse>("/api/exports"),
-  exportDetail: (id: string) =>
-    request<ExportDetailResponse>(`/api/exports/${encodeURIComponent(id)}`),
+  exportDetail: (id: string, signal?: AbortSignal) =>
+    request<ExportDetailResponse>(`/api/exports/${encodeURIComponent(id)}`, {
+      signal,
+    }),
   exportMessages: (
     id: string,
     filters: ExportFilters,
     offset: number,
     limit: number,
-    order: "asc" | "desc"
+    order: "asc" | "desc",
+    signal?: AbortSignal
   ) =>
     request<MessagePage>(
       `/api/exports/${encodeURIComponent(id)}/messages?${filtersQuery(
         filters,
         { offset, limit, order }
-      )}`
+      )}`,
+      { signal }
     ),
-  exportMessage: (id: string, messageId: string) =>
+  exportMessage: (id: string, messageId: string, signal?: AbortSignal) =>
     request<{ message: Record<string, unknown>; export: unknown }>(
       `/api/exports/${encodeURIComponent(id)}/messages/${encodeURIComponent(
         messageId
-      )}`
+      )}`,
+      { signal }
     ),
-  exportStats: (id: string, filters: ExportFilters) =>
+  exportStats: (id: string, filters: ExportFilters, signal?: AbortSignal) =>
     request<ExportStatsResponse>(
-      `/api/exports/${encodeURIComponent(id)}/stats?${filtersQuery(filters)}`
+      `/api/exports/${encodeURIComponent(id)}/stats?${filtersQuery(filters)}`,
+      { signal }
     ),
   exportCheckpoint: (
     id: string,
-    options: { year?: number | null; author?: string } = {}
+    options: { year?: number | null; author?: string; signal?: AbortSignal } = {},
+    signal?: AbortSignal
   ) => {
     const params = new URLSearchParams();
     if (options.year !== undefined && options.year !== null) {
@@ -183,7 +221,8 @@ export const api = {
     }
     const qs = params.toString();
     return request<ExportCheckpointResponse>(
-      `/api/exports/${encodeURIComponent(id)}/checkpoint${qs ? `?${qs}` : ""}`
+      `/api/exports/${encodeURIComponent(id)}/checkpoint${qs ? `?${qs}` : ""}`,
+      { signal: signal ?? options.signal }
     );
   },
   exportCheckpointHtml: async (

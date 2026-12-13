@@ -1,8 +1,8 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { FileCode2 } from "lucide-react";
 import CheckpointViewer from "../components/CheckpointViewer";
 import ExportHeader from "../components/ExportHeader";
-import { ApiError, api } from "../api";
+import { ApiError, api, isAbortError } from "../api";
 import { navigate } from "../hooks/useHashRoute";
 import { compact, fmt } from "../lib/format";
 import type {
@@ -15,6 +15,16 @@ interface CheckpointPageProps {
   exportId: string;
   initialYear?: string;
   initialAuthor?: string;
+}
+
+function checkpointFetchKey(
+  exportId: string,
+  year: number | null | undefined,
+  author: string
+): string {
+  const yearPart =
+    year === undefined ? "auto" : year === null ? "all" : String(year);
+  return `${exportId}|${yearPart}|${author}`;
 }
 
 export default function CheckpointPage({
@@ -45,6 +55,7 @@ export default function CheckpointPage({
   const [selectedAuthor, setSelectedAuthor] = useState<string>(
     () => initialAuthor ?? ""
   );
+  const lastFetchedKeyRef = useRef<string | null>(null);
 
   const loadDetail = useCallback(async () => {
     try {
@@ -80,17 +91,36 @@ export default function CheckpointPage({
 
   useEffect(() => {
     if (detail?.export.status !== "ready") return undefined;
+    const requestKey = checkpointFetchKey(
+      exportId,
+      selectedYear,
+      selectedAuthor
+    );
+    if (lastFetchedKeyRef.current === requestKey) {
+      return undefined;
+    }
+
     let cancelled = false;
+    const controller = new AbortController();
     setCheckpointLoading(true);
     setCheckpointError(null);
 
     api
-      .exportCheckpoint(exportId, {
-        year: selectedYear,
-        author: selectedAuthor || undefined,
-      })
+      .exportCheckpoint(
+        exportId,
+        {
+          year: selectedYear,
+          author: selectedAuthor || undefined,
+        },
+        controller.signal
+      )
       .then((data) => {
         if (cancelled) return;
+        lastFetchedKeyRef.current = checkpointFetchKey(
+          exportId,
+          data.checkpoint.year,
+          selectedAuthor
+        );
         setCheckpoint(data.checkpoint);
         setCheckpointError(null);
         if (selectedYear === undefined) {
@@ -98,7 +128,8 @@ export default function CheckpointPage({
         }
       })
       .catch((err) => {
-        if (cancelled) return;
+        if (cancelled || isAbortError(err)) return;
+        lastFetchedKeyRef.current = null;
         if (err instanceof ApiError && err.status === 409) {
           setPollKey((value) => value + 1);
           return;
@@ -111,6 +142,7 @@ export default function CheckpointPage({
 
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [detail?.export.status, exportId, selectedYear, selectedAuthor]);
 
@@ -128,6 +160,7 @@ export default function CheckpointPage({
   async function retryIndexing() {
     setRetrying(true);
     setDetailError(null);
+    lastFetchedKeyRef.current = null;
     try {
       await api.reindexExport(exportId);
       setPollKey((value) => value + 1);

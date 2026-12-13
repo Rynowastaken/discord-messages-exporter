@@ -8,7 +8,15 @@
  * guaranteed to be reachable.
  */
 import { createWriteStream } from "node:fs";
-import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import {
+  mkdir,
+  readdir,
+  readFile,
+  rename,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { extname, join } from "node:path";
 import { Readable, Transform } from "node:stream";
 import { pipeline } from "node:stream/promises";
@@ -75,6 +83,7 @@ const EXTENSIONS: Record<string, string> = {
 };
 
 const DEFAULT_MAX_BYTES = 200 * 1024 * 1024;
+const IDLE_TIMEOUT_MS = 60_000;
 
 function isDiscordAttachmentUrl(value: string): boolean {
   try {
@@ -161,13 +170,38 @@ async function fetchToFile(
   signal?: AbortSignal,
   request: typeof fetch = fetch
 ): Promise<number> {
-  const response = await request(url, {
-    headers: { "User-Agent": DEFAULT_USER_AGENT },
-    redirect: "follow",
-    signal: signal
-      ? AbortSignal.any([signal, AbortSignal.timeout(60_000)])
-      : AbortSignal.timeout(60_000),
-  });
+  const controller = new AbortController();
+  const fetchSignal = signal
+    ? AbortSignal.any([signal, controller.signal])
+    : controller.signal;
+  let timer: ReturnType<typeof setTimeout> | null = setTimeout(
+    () => controller.abort(new Error("download header timeout")),
+    IDLE_TIMEOUT_MS
+  );
+  const clearTimer = (): void => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  const resetIdleTimer = (): void => {
+    clearTimer();
+    timer = setTimeout(
+      () => controller.abort(new Error("download stalled")),
+      IDLE_TIMEOUT_MS
+    );
+  };
+
+  let response: Response;
+  try {
+    response = await request(url, {
+      headers: { "User-Agent": DEFAULT_USER_AGENT },
+      redirect: "follow",
+      signal: fetchSignal,
+    });
+  } finally {
+    clearTimer();
+  }
   if (!response.ok || !response.body) {
     await response.body?.cancel().catch(() => {});
     if (response.status === 429 || response.status >= 500) {
@@ -185,8 +219,10 @@ async function fetchToFile(
     throw new Error("attachment exceeds the size limit");
   }
   let bytes = 0;
+  resetIdleTimer();
   const limiter = new Transform({
     transform(chunk: Buffer, _encoding, callback) {
+      resetIdleTimer();
       bytes += chunk.length;
       if (bytes > maxBytes) {
         callback(new Error("attachment exceeds the size limit"));
@@ -195,11 +231,16 @@ async function fetchToFile(
       callback(null, chunk);
     },
   });
-  await pipeline(
-    Readable.fromWeb(response.body as never),
-    limiter,
-    createWriteStream(tmpPath, { flags: "wx" })
-  );
+  try {
+    await pipeline(
+      Readable.fromWeb(response.body as never),
+      limiter,
+      createWriteStream(tmpPath, { flags: "wx" }),
+      { signal: fetchSignal }
+    );
+  } finally {
+    clearTimer();
+  }
   return bytes;
 }
 
@@ -225,6 +266,10 @@ export async function downloadExportAttachments(
   const attachments = new Map<string, AttachmentRef>();
   await scanExportFile(sourcePath, {
     onMetadata: () => {},
+    filterRaw: (raw) =>
+      raw.includes('"attachments"') &&
+      !raw.includes('"attachments":[]') &&
+      !/"attachments"\s*:\s*\[\s*\]/.test(raw),
     onMessage: (message) => {
       const list = (message as { attachments?: unknown }).attachments;
       if (!Array.isArray(list)) return;
@@ -246,7 +291,22 @@ export async function downloadExportAttachments(
     files: {},
   };
   await mkdir(outDir, { recursive: true });
+  const previousManifest = await readAttachmentManifest(outDir);
+  if (previousManifest?.files) {
+    for (const [id, entry] of Object.entries(previousManifest.files)) {
+      if (attachments.has(id)) {
+        manifest.files[id] = entry;
+      }
+    }
+  }
+  let existingFiles: Set<string>;
+  try {
+    existingFiles = new Set(await readdir(outDir));
+  } catch {
+    existingFiles = new Set();
+  }
 
+  let cdnCooldownUntil = 0;
   let lastProgress = 0;
   const emit = (force = false): void => {
     const now = performance.now();
@@ -262,7 +322,9 @@ export async function downloadExportAttachments(
     if (finished()) return;
     const file = fileNameFor(ref);
     const finalPath = join(outDir, file);
-    const existing = await existsWithBytes(finalPath);
+    const existing = existingFiles.has(file)
+      ? await existsWithBytes(finalPath)
+      : null;
     if (
       existing !== null &&
       (ref.expectedSize === null || existing === ref.expectedSize)
@@ -294,6 +356,11 @@ export async function downloadExportAttachments(
     for (const source of sources) {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         if (finished()) break;
+        const cooldownWait = cdnCooldownUntil - performance.now();
+        if (cooldownWait > 0) {
+          await sleep(cooldownWait, signal).catch(() => {});
+          if (finished()) break;
+        }
         try {
           const bytes = await fetchToFile(
             source,
@@ -322,11 +389,18 @@ export async function downloadExportAttachments(
             (err instanceof Error &&
               !err.message.startsWith("HTTP ") &&
               !err.message.includes("size limit"));
-          if (!retryable || attempt === 2) break;
           const delayMs =
             err instanceof TransientHttpError && err.retryAfterMs
               ? err.retryAfterMs + Math.random() * 250
               : 500 * 2 ** attempt * (0.5 + Math.random() * 0.5);
+          if (err instanceof TransientHttpError && err.status === 429) {
+            const cooldownMs = err.retryAfterMs ?? delayMs;
+            cdnCooldownUntil = Math.max(
+              cdnCooldownUntil,
+              performance.now() + cooldownMs
+            );
+          }
+          if (!retryable || attempt === 2) break;
           await sleep(delayMs, signal).catch(() => {});
         }
       }

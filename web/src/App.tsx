@@ -3,7 +3,6 @@ import useJobs from "./hooks/useJobs";
 import { useHashRoute } from "./hooks/useHashRoute";
 import { api, isActive } from "./api";
 import TopBar from "./components/TopBar";
-import TokenPrompt from "./components/TokenPrompt";
 import TitleBar from "./components/TitleBar";
 import ArchiveBackdrop from "./components/ArchiveBackdrop";
 import ScrollEdgeBlur from "./components/ScrollEdgeBlur";
@@ -17,10 +16,11 @@ const ExplorerPage = lazy(() => import("./pages/ExplorerPage"));
 const InsightsPage = lazy(() => import("./pages/InsightsPage"));
 const MessagesPage = lazy(() => import("./pages/MessagesPage"));
 const CheckpointPage = lazy(() => import("./pages/CheckpointPage"));
+const TokenPrompt = lazy(() => import("./components/TokenPrompt"));
 
 export default function App() {
-  const jobsState = useJobs();
   const route = useHashRoute();
+  const jobsState = useJobs({ pollSelectedJob: route.name === "export" });
   const [sessionToken, setSessionToken] = useState("");
   const [sessionIsBot, setSessionIsBot] = useState(false);
   const [identity, setIdentity] = useState<Identity | null>(null);
@@ -270,13 +270,17 @@ export default function App() {
         </div>
       </div>
       <ScrollEdgeBlur />
-      <TokenPrompt
-        open={tokenPromptOpen}
-        onClose={() => setTokenPromptOpen(false)}
-        onConnected={(status) => {
-          void handleTokenConnected(status);
-        }}
-      />
+      {tokenPromptOpen ? (
+        <Suspense fallback={null}>
+          <TokenPrompt
+            open={tokenPromptOpen}
+            onClose={() => setTokenPromptOpen(false)}
+            onConnected={(status) => {
+              void handleTokenConnected(status);
+            }}
+          />
+        </Suspense>
+      ) : null}
     </div>
   );
 }

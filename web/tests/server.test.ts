@@ -1,8 +1,13 @@
 import assert from "node:assert/strict";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import {
+  request as httpRequest,
+  type IncomingHttpHeaders,
+} from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { brotliDecompressSync, gunzipSync } from "node:zlib";
 import {
   after,
   before,
@@ -18,6 +23,7 @@ import {
   setClientFactory,
   textChannels,
 } from "../server.js";
+import { getExportDirectory } from "../exports.js";
 import { recordLog } from "../log-buffer.js";
 
 interface JobInternals {
@@ -848,6 +854,233 @@ describe("browse API", () => {
         `${base}/api/exports/${encodeURIComponent(exportId)}/checkpoint?year=26`
       );
       assert.equal(badYear.status, 400);
+    } finally {
+      await fetch(`${base}/api/exports/${encodeURIComponent(exportId)}`, {
+        method: "DELETE",
+      });
+    }
+  });
+
+  test("configures server HTTP timeouts", () => {
+    assert.equal(server.headersTimeout, 30_000);
+    assert.equal(server.keepAliveTimeout, 60_000);
+    assert.equal(server.requestTimeout, 0);
+  });
+
+  test("compresses large buffered responses with br/gzip and skips small payloads", async () => {
+    function rawGet(
+      pathname: string,
+      headers: Record<string, string> = {}
+    ): Promise<{
+      status: number;
+      headers: IncomingHttpHeaders;
+      body: Buffer;
+    }> {
+      return new Promise((resolveReq, rejectReq) => {
+        const req = httpRequest(
+          base + pathname,
+          { method: "GET", headers },
+          (res) => {
+            const chunks: Buffer[] = [];
+            res.on("data", (chunk: Buffer) => chunks.push(chunk));
+            res.on("end", () =>
+              resolveReq({
+                status: res.statusCode ?? 0,
+                headers: res.headers,
+                body: Buffer.concat(chunks),
+              })
+            );
+            res.on("error", rejectReq);
+          }
+        );
+        req.on("error", rejectReq);
+        req.end();
+      });
+    }
+
+    // Small payload (< 1024 bytes) should stay uncompressed.
+    const small = await rawGet("/api/token", {
+      "Accept-Encoding": "br, gzip",
+    });
+    assert.equal(small.status, 200);
+    assert.equal(small.headers["content-encoding"], undefined);
+
+    // Ensure /api/logs exceeds 1024 bytes.
+    for (let i = 0; i < 20; i += 1) {
+      recordLog("info", `compression-probe-line-${i}-${"x".repeat(80)}`);
+    }
+
+    const brLogs = await rawGet("/api/logs", {
+      "Accept-Encoding": "gzip, br",
+    });
+    assert.equal(brLogs.status, 200);
+    assert.equal(brLogs.headers["content-encoding"], "br");
+    assert.equal(brLogs.headers.vary, "Accept-Encoding");
+    const brText = brotliDecompressSync(brLogs.body).toString("utf8");
+    assert.match(brText, /compression-probe-line-0/);
+
+    const gzLogs = await rawGet("/api/logs", {
+      "Accept-Encoding": "gzip",
+    });
+    assert.equal(gzLogs.status, 200);
+    assert.equal(gzLogs.headers["content-encoding"], "gzip");
+    assert.equal(gzLogs.headers.vary, "Accept-Encoding");
+    const gzText = gunzipSync(gzLogs.body).toString("utf8");
+    assert.match(gzText, /compression-probe-line-0/);
+  });
+
+  test("returns 413 with Connection: close for oversized JSON bodies", async () => {
+    const oversized = JSON.stringify({
+      kind: "guilds",
+      token: "t",
+      pad: "a".repeat(70 * 1024),
+    });
+    const res = await new Promise<{
+      status: number;
+      headers: IncomingHttpHeaders;
+      body: string;
+    }>((resolveReq, rejectReq) => {
+      const req = httpRequest(
+        base + "/api/browse",
+        {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "Content-Length": String(Buffer.byteLength(oversized)),
+          },
+        },
+        (response) => {
+          const chunks: Buffer[] = [];
+          response.on("data", (chunk: Buffer) => chunks.push(chunk));
+          response.on("end", () =>
+            resolveReq({
+              status: response.statusCode ?? 0,
+              headers: response.headers,
+              body: Buffer.concat(chunks).toString("utf8"),
+            })
+          );
+          response.on("error", rejectReq);
+        }
+      );
+      req.on("error", rejectReq);
+      req.end(oversized);
+    });
+    assert.equal(res.status, 413);
+    assert.equal(res.headers.connection, "close");
+  });
+
+  test("supports ETag/304 on attachments, keeps raw download uncompressed, and validates export-html JSON", async () => {
+    const payload = JSON.stringify({
+      export_metadata: {
+        mode: "server",
+        guild: { id: "888", name: "Caching Test Guild" },
+        channels: [{ id: "c1", name: "general", status: "done" }],
+        target_user_id: null,
+      },
+      messages: [
+        {
+          id: "601",
+          channel_id: "c1",
+          timestamp: "2026-03-01T12:00:00Z",
+          author: { id: "u1", username: "alice", global_name: "Alice" },
+          content: "hello ".repeat(300),
+          attachments: [],
+          reactions: [],
+          edited_timestamp: null,
+          message_reference: null,
+          referenced_message: null,
+          embeds: [],
+          stickers: [],
+        },
+      ],
+    });
+
+    const importedRes = await fetch(base + "/api/exports/import", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Filename": "etag-fixture.json",
+      },
+      body: payload,
+    });
+    assert.equal(importedRes.status, 202);
+    const importedBody = (await importedRes.json()) as {
+      export: { id: string };
+    };
+    const exportId = importedBody.export.id;
+
+    try {
+      // Wait for indexing to finish.
+      for (let i = 0; i < 60; i += 1) {
+        const check = await fetch(
+          `${base}/api/exports/${encodeURIComponent(exportId)}`
+        );
+        const body = (await check.json()) as { export: { status: string } };
+        if (body.export.status === "ready") break;
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      }
+
+      // Raw download should stay uncompressed even when client accepts br/gzip.
+      const dl = await new Promise<{
+        status: number;
+        headers: IncomingHttpHeaders;
+      }>((resolveReq, rejectReq) => {
+        const req = httpRequest(
+          `${base}/api/exports/${encodeURIComponent(exportId)}/download`,
+          { method: "GET", headers: { "Accept-Encoding": "br, gzip" } },
+          (res) => {
+            res.resume();
+            res.on("end", () =>
+              resolveReq({ status: res.statusCode ?? 0, headers: res.headers })
+            );
+            res.on("error", rejectReq);
+          }
+        );
+        req.on("error", rejectReq);
+        req.end();
+      });
+      assert.equal(dl.status, 200);
+      assert.equal(dl.headers["content-encoding"], undefined);
+
+      // export-html should return 400 on malformed JSON rather than swallowing the error.
+      const badHtml = await fetch(
+        `${base}/api/exports/${encodeURIComponent(exportId)}/checkpoint/export-html`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: "{not-valid-json",
+        }
+      );
+      assert.equal(badHtml.status, 400);
+
+      // Attachment ETag + 304 Not Modified.
+      const exportDir = getExportDirectory(exportId);
+      assert.ok(exportDir);
+      const attachmentsDir = join(exportDir, "attachments");
+      await mkdir(attachmentsDir, { recursive: true });
+      await writeFile(join(attachmentsDir, "999.png"), Buffer.from([137, 80, 78, 71]));
+      await writeFile(
+        join(attachmentsDir, "manifest.json"),
+        JSON.stringify({
+          files: {
+            "999": { file: "999.png", content_type: "image/png" },
+          },
+        })
+      );
+
+      const first = await fetch(
+        `${base}/api/exports/${encodeURIComponent(exportId)}/attachments/999`
+      );
+      assert.equal(first.status, 200);
+      const etag = first.headers.get("etag");
+      assert.ok(etag && etag.startsWith('W/"'));
+
+      const cached = await fetch(
+        `${base}/api/exports/${encodeURIComponent(exportId)}/attachments/999`,
+        { headers: { "If-None-Match": etag } }
+      );
+      assert.equal(cached.status, 304);
+      assert.equal(await cached.text(), "");
     } finally {
       await fetch(`${base}/api/exports/${encodeURIComponent(exportId)}`, {
         method: "DELETE",

@@ -55,10 +55,34 @@ export default function ExplorerPage() {
 
   useEffect(() => {
     if (!hasIndexing) return undefined;
-    const timer = window.setInterval(() => {
-      void refresh();
-    }, 1500);
-    return () => window.clearInterval(timer);
+    let cancelled = false;
+    let timer: number | undefined;
+
+    const schedule = () => {
+      if (cancelled || document.hidden) return;
+      timer = window.setTimeout(async () => {
+        await refresh();
+        schedule();
+      }, 1500);
+    };
+
+    const onVisibility = () => {
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        timer = undefined;
+      }
+      if (!document.hidden && !cancelled) {
+        void refresh().finally(schedule);
+      }
+    };
+
+    schedule();
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      cancelled = true;
+      if (timer !== undefined) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
   }, [hasIndexing, refresh]);
 
   async function upload(file: File | undefined | null) {

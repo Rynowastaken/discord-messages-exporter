@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { memo, useId, useMemo, useState } from "react";
 import { fmt } from "../lib/format";
 import type {
   CheckpointRelationEdge,
@@ -29,7 +29,7 @@ function shortLabel(name: string, max = 14): string {
   return `${trimmed.slice(0, max - 1).trimEnd()}…`;
 }
 
-export default function RelationMap({ graph }: RelationMapProps) {
+function RelationMap({ graph }: RelationMapProps) {
   const clipPrefix = useId().replace(/:/g, "");
   const [hoveredId, setHoveredId] = useState<string | null>(null);
   const [pinnedId, setPinnedId] = useState<string | null>(null);
@@ -113,6 +113,56 @@ export default function RelationMap({ graph }: RelationMapProps) {
     [nodes]
   );
 
+  const edgePaths = useMemo(() => {
+    const result: Array<{
+      edge: CheckpointRelationEdge;
+      d: string;
+      strokeW: number;
+    }> = [];
+    for (const edge of edges) {
+      const src = nodeMap.get(edge.source);
+      const dst = nodeMap.get(edge.target);
+      if (!src || !dst) continue;
+
+      const dx = dst.x - src.x;
+      const dy = dst.y - src.y;
+      const dist = Math.hypot(dx, dy) || 1;
+      const ux = dx / dist;
+      const uy = dy / dist;
+      const nx = -uy;
+      const ny = ux;
+
+      const startX = src.x + ux * (src.r + 3);
+      const startY = src.y + uy * (src.r + 3);
+      const endX = dst.x - ux * (dst.r + 6);
+      const endY = dst.y - uy * (dst.r + 6);
+
+      const hasReverse = pairSet.has(`${edge.target}->${edge.source}`);
+      const midX = (startX + endX) / 2;
+      const midY = (startY + endY) / 2;
+
+      let offset = 0;
+      if (hasReverse) {
+        offset = 22;
+      } else if (graph.mode === "author" && !src.is_focus && !dst.is_focus) {
+        // Bow peer-to-peer chords outward so they stay clear of the center node.
+        const toCenterDot = (cx - midX) * nx + (cy - midY) * ny;
+        offset = toCenterDot >= 0 ? -34 : 34;
+      } else {
+        offset = 12;
+      }
+
+      const ctrlX = midX + nx * offset;
+      const ctrlY = midY + ny * offset;
+      const d = `M ${startX.toFixed(1)} ${startY.toFixed(1)} Q ${ctrlX.toFixed(
+        1
+      )} ${ctrlY.toFixed(1)} ${endX.toFixed(1)} ${endY.toFixed(1)}`;
+      const strokeW = 1.2 + (edge.count / maxEdgeCount) * 3.4;
+      result.push({ edge, d, strokeW });
+    }
+    return result;
+  }, [edges, nodeMap, pairSet, maxEdgeCount, graph.mode, cx, cy]);
+
   const defaultId = useMemo(() => {
     const focus = nodes.find((n) => n.is_focus);
     return focus?.id ?? nodes[0]?.id ?? null;
@@ -172,46 +222,6 @@ export default function RelationMap({ graph }: RelationMapProps) {
     );
   }
 
-  const renderEdgePath = (edge: CheckpointRelationEdge) => {
-    const src = nodeMap.get(edge.source);
-    const dst = nodeMap.get(edge.target);
-    if (!src || !dst) return null;
-
-    const dx = dst.x - src.x;
-    const dy = dst.y - src.y;
-    const dist = Math.hypot(dx, dy) || 1;
-    const ux = dx / dist;
-    const uy = dy / dist;
-    const nx = -uy;
-    const ny = ux;
-
-    const startX = src.x + ux * (src.r + 3);
-    const startY = src.y + uy * (src.r + 3);
-    const endX = dst.x - ux * (dst.r + 6);
-    const endY = dst.y - uy * (dst.r + 6);
-
-    const hasReverse = pairSet.has(`${edge.target}->${edge.source}`);
-    const midX = (startX + endX) / 2;
-    const midY = (startY + endY) / 2;
-
-    let offset = 0;
-    if (hasReverse) {
-      offset = 22;
-    } else if (graph.mode === "author" && !src.is_focus && !dst.is_focus) {
-      // Bow peer-to-peer chords outward so they stay clear of the center node.
-      const toCenterDot = (cx - midX) * nx + (cy - midY) * ny;
-      offset = toCenterDot >= 0 ? -34 : 34;
-    } else {
-      offset = 12;
-    }
-
-    const ctrlX = midX + nx * offset;
-    const ctrlY = midY + ny * offset;
-    return `M ${startX.toFixed(1)} ${startY.toFixed(1)} Q ${ctrlX.toFixed(
-      1
-    )} ${ctrlY.toFixed(1)} ${endX.toFixed(1)} ${endY.toFixed(1)}`;
-  };
-
   return (
     <div className="cp-relation-card">
       <div className="cp-relation-head">
@@ -263,13 +273,10 @@ export default function RelationMap({ graph }: RelationMapProps) {
           </defs>
 
           <g className="cp-relation-edges">
-            {edges.map((edge) => {
-              const d = renderEdgePath(edge);
-              if (!d) return null;
+            {edgePaths.map(({ edge, d, strokeW }) => {
               const isConnected =
                 activeId === edge.source || activeId === edge.target;
               const isOutgoing = activeId === edge.source;
-              const strokeW = 1.2 + (edge.count / maxEdgeCount) * 3.4;
               return (
                 <path
                   key={`${edge.source}->${edge.target}`}
@@ -415,3 +422,5 @@ export default function RelationMap({ graph }: RelationMapProps) {
     </div>
   );
 }
+
+export default memo(RelationMap);

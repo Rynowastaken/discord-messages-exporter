@@ -1,22 +1,26 @@
 import {
+  memo,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
 } from "react";
-import type { ReactNode, TouchEvent } from "react";
+import type { CSSProperties, ReactNode, TouchEvent } from "react";
 import {
   Activity,
   AlertTriangle,
   ArrowLeftRight,
+  Award,
   Check,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Code2,
   Copy,
   Download,
   FileText,
+  Flame,
   Image as ImageIcon,
   LayoutGrid,
   Link2,
@@ -28,6 +32,8 @@ import {
   Reply,
   RotateCcw,
   Sparkles,
+  Trophy,
+  Zap,
 } from "lucide-react";
 import RelationMap from "../charts/RelationMap";
 import Avatar from "./Avatar";
@@ -41,10 +47,12 @@ import {
   renderCheckpointCardPng,
 } from "../lib/checkpointCardCanvas";
 import { messageTimestamp } from "../lib/exportView";
-import { compact, dateSpan, fmt, shortDate } from "../lib/format";
+import { compact, dateSpan, duration, fmt, shortDate } from "../lib/format";
 import type {
   CheckpointArchetypeId,
+  CheckpointAuthor,
   CheckpointData,
+  CheckpointTimeRecords,
   ExportSummary,
   SelectOption,
 } from "../types";
@@ -69,7 +77,7 @@ export interface CheckpointViewerProps {
 }
 
 type ViewMode = "story" | "grid";
-type HighlightTab = "longest" | "first" | "last";
+type HighlightTab = "longest" | "first" | "last" | "most_reacted";
 type CardAspect = "portrait" | "landscape";
 
 const SLIDE_TITLES = [
@@ -77,8 +85,11 @@ const SLIDE_TITLES = [
   "Volume & Rhythm",
   "Top Channels",
   "Top Voices & Sidekick",
+  "Server Awards",
+  "Conversation Dynamics",
   "Emojis & Signature Words",
   "Archetype & Highlight",
+  "Records & Time Capsule",
   "Shareable Summary Card",
 ] as const;
 
@@ -97,6 +108,58 @@ const WEEKDAYS = [
 
 function pct(ratio: number): string {
   return `${Math.round(Math.max(0, ratio) * 100)}%`;
+}
+
+function formatHour(hour: number): string {
+  const normalized = ((Math.round(hour) % 24) + 24) % 24;
+  return `${String(normalized).padStart(2, "0")}:00`;
+}
+
+function formatDrought(seconds: number): string {
+  const days = Math.floor(seconds / 86400);
+  if (days >= 1) {
+    const hours = Math.floor((seconds % 86400) / 3600);
+    return hours > 0 ? `${fmt(days)}d ${hours}h` : `${fmt(days)}d`;
+  }
+  return duration(seconds);
+}
+
+function weekendPersonaLabel(
+  persona: CheckpointTimeRecords["weekend_persona"]
+): string {
+  switch (persona) {
+    case "weekend-warrior":
+      return "Weekend Warrior";
+    case "weekday-grinder":
+      return "Weekday Grinder";
+    case "always-on":
+    default:
+      return "Always On";
+  }
+}
+
+function parseSleepWindow(
+  windowText: string | null | undefined
+): { start: number; end: number } | null {
+  if (!windowText) return null;
+  const match = windowText.match(/(\d{1,2}):\d{2}\s*[–-]\s*(\d{1,2}):\d{2}/);
+  if (!match) return null;
+  const start = Number(match[1]);
+  const end = Number(match[2]);
+  if (!Number.isFinite(start) || !Number.isFinite(end)) return null;
+  return { start: ((start % 24) + 24) % 24, end: ((end % 24) + 24) % 24 };
+}
+
+function isHourInSleepWindow(
+  hour: number,
+  startHour: number,
+  endHour: number
+): boolean {
+  if (startHour === endHour) return false;
+  if (startHour < endHour) {
+    return hour >= startHour && hour < endHour;
+  }
+  return hour >= startHour || hour < endHour;
 }
 
 const DISCORD_TOKEN_RE =
@@ -193,7 +256,7 @@ function CheckpointEmoji({
   if (emojiId && !failed) {
     return (
       <img
-        className="checkpoint-emoji-img"
+        className="cp-emoji-img"
         src={`https://cdn.discordapp.com/emojis/${emojiId}.png?size=${size}`}
         alt={emoji}
         title={`:${emoji}:`}
@@ -204,7 +267,7 @@ function CheckpointEmoji({
     );
   }
   return (
-    <span className="checkpoint-emoji-text">
+    <span className="cp-emoji-text">
       {emojiId ? `:${emoji}:` : emoji}
     </span>
   );
@@ -233,6 +296,299 @@ function ArchetypeIcon({ id }: { id: CheckpointArchetypeId }) {
   }
 }
 
+interface SparkPoint {
+  key: string;
+  label: string;
+  count: number;
+}
+
+const ActivitySparkline = memo(function ActivitySparkline({
+  sparkline,
+  maxCount,
+  peakPoint,
+}: {
+  sparkline: SparkPoint[];
+  maxCount: number;
+  peakPoint: SparkPoint | null;
+}) {
+  const [activeSparkIndex, setActiveSparkIndex] = useState<number | null>(null);
+
+  useEffect(() => {
+    setActiveSparkIndex(null);
+  }, [sparkline]);
+
+  const hoveredPoint =
+    activeSparkIndex !== null ? sparkline[activeSparkIndex] ?? null : null;
+  const readout = hoveredPoint ?? peakPoint;
+  const svgWidth = 560;
+  const svgHeight = 96;
+  const barGap = sparkline.length > 24 ? 2 : 5;
+  const barWidth = sparkline.length
+    ? Math.max(
+        4,
+        (svgWidth - barGap * (sparkline.length - 1)) / sparkline.length
+      )
+    : 0;
+
+  return (
+    <div className="cp-sparkline-block">
+      <div className="cp-sparkline-head">
+        <span>Activity over time</span>
+        <span className="cp-sparkline-readout">
+          {readout
+            ? `${readout.label}: ${fmt(readout.count)} ${
+                readout.count === 1 ? "message" : "messages"
+              }${readout === peakPoint && !hoveredPoint ? " (peak)" : ""}`
+            : "—"}
+        </span>
+      </div>
+      <svg
+        className="cp-sparkline-svg"
+        viewBox={`0 0 ${svgWidth} ${svgHeight}`}
+        role="img"
+        aria-label="Activity sparkline"
+        onMouseLeave={() => setActiveSparkIndex(null)}
+      >
+        {sparkline.map((point, idx) => {
+          const height = Math.max(
+            4,
+            Math.round((point.count / maxCount) * (svgHeight - 8))
+          );
+          const x = idx * (barWidth + barGap);
+          const y = svgHeight - height;
+          const isPeak = point.count === maxCount;
+          const isFocused = activeSparkIndex === idx;
+          return (
+            <rect
+              key={point.key}
+              x={x}
+              y={y}
+              width={barWidth}
+              height={height}
+              rx={2}
+              className={`cp-spark-bar${
+                isPeak ? " cp-spark-bar--peak" : ""
+              }${isFocused ? " cp-spark-bar--active" : ""}`}
+              tabIndex={0}
+              aria-label={`${point.label}: ${fmt(point.count)} messages`}
+              onMouseEnter={() => setActiveSparkIndex(idx)}
+              onFocus={() => setActiveSparkIndex(idx)}
+              onBlur={() => setActiveSparkIndex(null)}
+            />
+          );
+        })}
+      </svg>
+      <p className="sr-only">
+        Activity spans {sparkline.length} intervals; peak was{" "}
+        {peakPoint
+          ? `${peakPoint.label} with ${fmt(peakPoint.count)} messages`
+          : "unavailable"}
+        .
+      </p>
+    </div>
+  );
+});
+
+const ChatDnaRadar = memo(function ChatDnaRadar({
+  axes,
+}: {
+  axes: Array<{ key: string; label: string; value: number }>;
+}) {
+  const items = axes.slice(0, 5);
+  if (items.length < 3) return null;
+
+  const size = 240;
+  const cx = size / 2;
+  const cy = size / 2 + 4;
+  const radius = 74;
+  const rings = [0.33, 0.66, 1];
+
+  const pointAt = (index: number, scale: number) => {
+    const angle = -Math.PI / 2 + (index / items.length) * Math.PI * 2;
+    return {
+      x: cx + Math.cos(angle) * radius * scale,
+      y: cy + Math.sin(angle) * radius * scale,
+    };
+  };
+
+  const polygonPoints = items
+    .map((axis, idx) => {
+      const clamped = Math.max(8, Math.min(100, axis.value)) / 100;
+      const pt = pointAt(idx, clamped);
+      return `${pt.x.toFixed(1)},${pt.y.toFixed(1)}`;
+    })
+    .join(" ");
+
+  return (
+    <div className="cp-subpanel cp-dna-radar">
+      <div className="cp-dna-radar-head">
+        <span className="cp-stat-label">Chat DNA</span>
+        <span className="cp-stat-sub">5-axis behavioral profile</span>
+      </div>
+      <svg
+        className="cp-dna-radar-svg"
+        viewBox={`0 0 ${size} ${size}`}
+        role="img"
+        aria-label={`Chat DNA radar: ${items
+          .map((a) => `${a.label} ${Math.round(a.value)}`)
+          .join(", ")}`}
+      >
+        {rings.map((ring) => {
+          const pts = items
+            .map((_, idx) => {
+              const p = pointAt(idx, ring);
+              return `${p.x.toFixed(1)},${p.y.toFixed(1)}`;
+            })
+            .join(" ");
+          return (
+            <polygon key={ring} points={pts} className="cp-dna-grid-ring" />
+          );
+        })}
+
+        {items.map((axis, idx) => {
+          const outer = pointAt(idx, 1);
+          const labelPt = pointAt(idx, 1.24);
+          return (
+            <g key={axis.key}>
+              <line
+                x1={cx}
+                y1={cy}
+                x2={outer.x}
+                y2={outer.y}
+                className="cp-dna-axis"
+              />
+              <text
+                x={labelPt.x}
+                y={labelPt.y}
+                textAnchor="middle"
+                dominantBaseline="middle"
+                className="cp-dna-label"
+              >
+                {axis.label}
+              </text>
+            </g>
+          );
+        })}
+
+        <polygon points={polygonPoints} className="cp-dna-shape" />
+
+        {items.map((axis, idx) => {
+          const clamped = Math.max(8, Math.min(100, axis.value)) / 100;
+          const pt = pointAt(idx, clamped);
+          return (
+            <circle
+              key={`${axis.key}-dot`}
+              cx={pt.x}
+              cy={pt.y}
+              r={3.2}
+              className="cp-dna-dot"
+            />
+          );
+        })}
+      </svg>
+    </div>
+  );
+});
+
+const ChronotypeStrip = memo(function ChronotypeStrip({
+  hourlyCounts,
+  peakHour,
+  sleepWindowLabel,
+  sleepStart,
+  sleepEnd,
+  label,
+  peakWindow,
+  timezoneLabel,
+}: {
+  hourlyCounts: number[];
+  peakHour: number;
+  sleepWindowLabel: string | null;
+  sleepStart: number | null;
+  sleepEnd: number | null;
+  label: string;
+  peakWindow: string | null;
+  timezoneLabel: string;
+}) {
+  const maxVal = Math.max(1, ...hourlyCounts);
+
+  return (
+    <div className="cp-subpanel cp-clock-24">
+      <div className="cp-clock-24-head">
+        <div>
+          <span className="cp-stat-label">
+            24-hour circadian rhythm · {timezoneLabel}
+          </span>
+          <strong className="cp-clock-24-title">
+            {label}
+            {peakWindow ? ` · peak ${peakWindow}` : ""}
+          </strong>
+        </div>
+        {sleepWindowLabel ? (
+          <span className="cp-pill">
+            <Moon size={12} strokeWidth={1.5} aria-hidden="true" />
+            Sleep window {sleepWindowLabel}
+          </span>
+        ) : null}
+      </div>
+      <div
+        className="cp-clock-24-bars"
+        role="img"
+        aria-label={`Hourly activity across 24 hours, peaking at ${formatHour(peakHour)}`}
+      >
+        {hourlyCounts.map((count, hour) => {
+          const heightPct = Math.max(6, Math.round((count / maxVal) * 100));
+          const isPeak = hour === peakHour && count > 0;
+          const isSleep =
+            sleepStart !== null &&
+            sleepEnd !== null &&
+            isHourInSleepWindow(hour, sleepStart, sleepEnd);
+          return (
+            <div
+              key={hour}
+              className={`cp-clock-24-col${
+                isPeak ? " cp-clock-24-col--peak" : ""
+              }${isSleep ? " cp-clock-24-col--sleep" : ""}`}
+              title={`${formatHour(hour)}: ${fmt(count)} messages`}
+            >
+              <div className="cp-clock-24-track">
+                <div
+                  className="cp-clock-24-fill"
+                  style={{ height: `${heightPct}%` }}
+                />
+              </div>
+              {hour % 6 === 0 ? (
+                <span className="cp-clock-24-tick">
+                  {String(hour).padStart(2, "0")}
+                </span>
+              ) : (
+                <span className="cp-clock-24-tick" aria-hidden="true" />
+              )}
+            </div>
+          );
+        })}
+      </div>
+    </div>
+  );
+});
+
+function AuthorMiniRow({
+  author,
+  meta,
+}: {
+  author: CheckpointAuthor;
+  meta: string;
+}) {
+  return (
+    <li className="cp-mini-author-row">
+      <div className="cp-voice-avatar">
+        <Avatar src={author.avatar_url} name={author.display_name} round />
+      </div>
+      <span className="cp-mini-author-name">{author.display_name}</span>
+      <span className="cp-mini-author-meta">{meta}</span>
+    </li>
+  );
+}
+
 export default function CheckpointViewer({
   mode,
   item,
@@ -257,7 +613,6 @@ export default function CheckpointViewer({
     prefersReducedMotion
   );
   const [playing, setPlaying] = useState<boolean>(() => !prefersReducedMotion());
-  const [activeSparkIndex, setActiveSparkIndex] = useState<number | null>(null);
   const [highlightTab, setHighlightTab] = useState<HighlightTab>("longest");
   const [cardAspect, setCardAspect] = useState<CardAspect>("portrait");
   const [downloading, setDownloading] = useState(false);
@@ -279,10 +634,11 @@ export default function CheckpointViewer({
   }, []);
 
   useEffect(() => {
-    setActiveSparkIndex(null);
     if (!checkpoint) return;
     if (checkpoint.highlights.longest?.content.trim()) {
       setHighlightTab("longest");
+    } else if (checkpoint.content_gems?.most_reacted) {
+      setHighlightTab("most_reacted");
     } else if (checkpoint.highlights.first) {
       setHighlightTab("first");
     } else if (checkpoint.highlights.last) {
@@ -374,9 +730,12 @@ export default function CheckpointViewer({
             return !current;
           });
         }
-      } else if (/^[1-7]$/.test(event.key)) {
+      } else if (/^[1-9]$/.test(event.key)) {
         event.preventDefault();
         goToSlide(Number(event.key) - 1, true);
+      } else if (event.key === "0") {
+        event.preventDefault();
+        goToSlide(9, true);
       }
     }
 
@@ -393,6 +752,117 @@ export default function CheckpointViewer({
     () => (checkpoint ? aggregateSparkline(checkpoint.stats.activity) : []),
     [checkpoint]
   );
+
+  const sparklineSummary = useMemo(() => {
+    const maxCount = Math.max(1, ...sparkline.map((p) => p.count));
+    const peakPoint = sparkline.reduce<(typeof sparkline)[number] | null>(
+      (best, point) => (!best || point.count > best.count ? point : best),
+      null
+    );
+    return { maxCount, peakPoint };
+  }, [sparkline]);
+
+  const cardMetrics = useMemo(
+    () => (checkpoint ? buildCheckpointCardMetrics(checkpoint) : null),
+    [checkpoint]
+  );
+
+  const chatDnaAxes = useMemo(() => {
+    if (!checkpoint) return [];
+    const dna = checkpoint.extras?.chat_dna;
+    if (dna) {
+      return [
+        { key: "verbosity", label: "Verbose", value: dna.verbosity },
+        { key: "nocturnal", label: "Nocturnal", value: dna.nocturnal },
+        { key: "social", label: "Social", value: dna.social },
+        { key: "expressive", label: "Expressive", value: dna.expressive },
+        { key: "multimedia", label: "Media", value: dna.multimedia },
+      ];
+    }
+    const s = checkpoint.stats;
+    return [
+      {
+        key: "verbosity",
+        label: "Verbose",
+        value: Math.min(100, Math.round((s.average_length / 180) * 100)),
+      },
+      {
+        key: "nocturnal",
+        label: "Nocturnal",
+        value: Math.min(100, Math.round((s.night_share / 0.4) * 100)),
+      },
+      {
+        key: "social",
+        label: "Social",
+        value: Math.min(100, Math.round((s.reply_rate / 0.4) * 100)),
+      },
+      {
+        key: "expressive",
+        label: "Expressive",
+        value: Math.min(
+          100,
+          Math.round((s.reactions / Math.max(1, s.total)) * 100)
+        ),
+      },
+      {
+        key: "multimedia",
+        label: "Media",
+        value: Math.min(100, Math.round(checkpoint.media_rate * 320)),
+      },
+    ];
+  }, [checkpoint]);
+
+  const circadian = useMemo(() => {
+    if (!checkpoint) return null;
+    const sleepLabel = checkpoint.extras?.cursed_hours?.sleep_window ?? null;
+    const parsedSleep = parseSleepWindow(sleepLabel);
+
+    if (checkpoint.extras?.chronotype?.hourly_24?.length === 24) {
+      const c = checkpoint.extras.chronotype;
+      let peakHour = 0;
+      for (let h = 1; h < 24; h++) {
+        if (c.hourly_24[h] > c.hourly_24[peakHour]) peakHour = h;
+      }
+      return {
+        label: c.title,
+        peakWindow: c.peak_window,
+        hourlyCounts: c.hourly_24,
+        peakHour,
+        sleepWindowLabel: sleepLabel,
+        sleepStart: parsedSleep?.start ?? null,
+        sleepEnd: parsedSleep?.end ?? null,
+      };
+    }
+
+    if (!checkpoint.stats.clock.length) return null;
+    const hourly = new Array<number>(24).fill(0);
+    for (const cell of checkpoint.stats.clock) {
+      if (cell.hour >= 0 && cell.hour < 24) {
+        hourly[cell.hour] += cell.count;
+      }
+    }
+    let peakHour = 0;
+    for (let h = 1; h < 24; h++) {
+      if (hourly[h] > hourly[peakHour]) peakHour = h;
+    }
+    const label =
+      peakHour < 6
+        ? "Late-night signal"
+        : peakHour < 12
+          ? "Morning cadence"
+          : peakHour < 18
+            ? "Afternoon peak"
+            : "Evening regular";
+    return {
+      label,
+      peakWindow: null,
+      hourlyCounts: hourly,
+      peakHour,
+      sleepWindowLabel: sleepLabel,
+      sleepStart: parsedSleep?.start ?? null,
+      sleepEnd: parsedSleep?.end ?? null,
+    };
+  }, [checkpoint]);
 
   const yearLabel =
     selectedYear === null
@@ -559,34 +1029,33 @@ export default function CheckpointViewer({
       }
 
       case 1: {
-        const maxCount = Math.max(1, ...sparkline.map((p) => p.count));
-        const peakPoint = sparkline.reduce<(typeof sparkline)[number] | null>(
-          (best, point) => (!best || point.count > best.count ? point : best),
-          null
-        );
-        const hoveredPoint =
-          activeSparkIndex !== null ? sparkline[activeSparkIndex] ?? null : null;
-        const readout = hoveredPoint ?? peakPoint;
-        const svgWidth = 560;
-        const svgHeight = 96;
-        const barGap = sparkline.length > 24 ? 2 : 5;
-        const barWidth = sparkline.length
-          ? Math.max(
-              4,
-              (svgWidth - barGap * (sparkline.length - 1)) / sparkline.length
-            )
-          : 0;
+        const peakHour = checkpoint.time_records?.peak_single_hour ?? null;
+        const weekendPersona = checkpoint.time_records?.weekend_persona ?? null;
 
         return (
           <div className="cp-slide">
             <header className="cp-slide-head">
-              <span className="cp-kicker">Volume & Rhythm</span>
+              <span className="cp-kicker">Volume &amp; Rhythm</span>
               <h2 className="cp-slide-title">How the pace held up</h2>
-              <span className="cp-pill">
-                <Moon size={13} strokeWidth={1.5} aria-hidden="true" />
-                {pct(stats.night_share)} posted 00:00–06:00{" "}
-                {stats.timezone_label || "local"}
-              </span>
+              <div className="cp-pill-row">
+                <span className="cp-pill">
+                  <Moon size={13} strokeWidth={1.5} aria-hidden="true" />
+                  {pct(stats.night_share)} posted 00:00–06:00{" "}
+                  {stats.timezone_label || "local"}
+                </span>
+                {peakHour ? (
+                  <span className="cp-pill cp-pill--accent">
+                    <Flame size={13} strokeWidth={1.5} aria-hidden="true" />
+                    Peak 1h chaos: {fmt(peakHour.count)} msgs
+                  </span>
+                ) : null}
+                {weekendPersona ? (
+                  <span className="cp-pill">
+                    <Clock size={13} strokeWidth={1.5} aria-hidden="true" />
+                    {weekendPersonaLabel(weekendPersona)}
+                  </span>
+                ) : null}
+              </div>
             </header>
 
             <div className="cp-kpi-grid">
@@ -638,61 +1107,11 @@ export default function CheckpointViewer({
             </div>
 
             {sparkline.length > 0 ? (
-              <div className="cp-sparkline-block">
-                <div className="cp-sparkline-head">
-                  <span>Activity over time</span>
-                  <span className="cp-sparkline-readout">
-                    {readout
-                      ? `${readout.label}: ${fmt(readout.count)} ${
-                          readout.count === 1 ? "message" : "messages"
-                        }${readout === peakPoint && !hoveredPoint ? " (peak)" : ""}`
-                      : "—"}
-                  </span>
-                </div>
-                <svg
-                  className="cp-sparkline-svg"
-                  viewBox={`0 0 ${svgWidth} ${svgHeight}`}
-                  role="img"
-                  aria-label="Activity sparkline"
-                  onMouseLeave={() => setActiveSparkIndex(null)}
-                >
-                  {sparkline.map((point, idx) => {
-                    const height = Math.max(
-                      4,
-                      Math.round((point.count / maxCount) * (svgHeight - 8))
-                    );
-                    const x = idx * (barWidth + barGap);
-                    const y = svgHeight - height;
-                    const isPeak = point.count === maxCount;
-                    const isFocused = activeSparkIndex === idx;
-                    return (
-                      <rect
-                        key={point.key}
-                        x={x}
-                        y={y}
-                        width={barWidth}
-                        height={height}
-                        rx={2}
-                        className={`cp-spark-bar${
-                          isPeak ? " cp-spark-bar--peak" : ""
-                        }${isFocused ? " cp-spark-bar--active" : ""}`}
-                        tabIndex={0}
-                        aria-label={`${point.label}: ${fmt(point.count)} messages`}
-                        onMouseEnter={() => setActiveSparkIndex(idx)}
-                        onFocus={() => setActiveSparkIndex(idx)}
-                        onBlur={() => setActiveSparkIndex(null)}
-                      />
-                    );
-                  })}
-                </svg>
-                <p className="sr-only">
-                  Activity spans {sparkline.length} intervals; peak was{" "}
-                  {peakPoint
-                    ? `${peakPoint.label} with ${fmt(peakPoint.count)} messages`
-                    : "unavailable"}
-                  .
-                </p>
-              </div>
+              <ActivitySparkline
+                sparkline={sparkline}
+                maxCount={sparklineSummary.maxCount}
+                peakPoint={sparklineSummary.peakPoint}
+              />
             ) : null}
           </div>
         );
@@ -701,13 +1120,15 @@ export default function CheckpointViewer({
       case 2: {
         const multiChannel =
           stats.channels > 1 && stats.top_channels.length > 1;
+        const cliques = checkpoint.social_extras?.channel_cliques ?? [];
+
         if (!multiChannel) {
           const buckets = stats.length_buckets.slice(0, 5);
           const maxBucket = Math.max(1, ...buckets.map((b) => b.count));
           return (
             <div className="cp-slide">
               <header className="cp-slide-head">
-                <span className="cp-kicker">Channel Pulse & Content Mix</span>
+                <span className="cp-kicker">Channel Pulse &amp; Content Mix</span>
                 <h2 className="cp-slide-title">What filled the channel</h2>
               </header>
 
@@ -810,6 +1231,36 @@ export default function CheckpointViewer({
                 );
               })}
             </ol>
+
+            {cliques.length > 0 ? (
+              <div className="cp-subpanel cp-clique-strip">
+                <span className="cp-stat-label">Channel cliques · regulars</span>
+                <div className="cp-clique-grid">
+                  {cliques.slice(0, 3).map((clique) => (
+                    <div
+                      key={clique.channel_id || clique.channel_name}
+                      className="cp-clique-item"
+                    >
+                      <strong className="cp-clique-channel">
+                        #{clique.channel_name} · {pct(clique.concentration)}
+                      </strong>
+                      <div className="cp-clique-regulars">
+                        {clique.regulars.slice(0, 3).map((regular) => (
+                          <span key={regular.id} className="cp-clique-chip">
+                            <Avatar
+                              src={regular.avatar_url}
+                              name={regular.display_name}
+                              round
+                            />
+                            <span>{regular.display_name}</span>
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
           </div>
         );
       }
@@ -818,6 +1269,8 @@ export default function CheckpointViewer({
         const voices = top_authors_rich.slice(0, 5);
         const maxVoice = Math.max(1, voices[0]?.count ?? 1);
         const showCadenceFallback = voices.length <= 1 && !top_sidekick;
+        const inseparableDuos =
+          checkpoint.social_extras?.inseparable_duos ?? [];
 
         return (
           <div className="cp-slide">
@@ -986,23 +1439,240 @@ export default function CheckpointViewer({
                 )}
               </div>
             </div>
+
+            {inseparableDuos.length > 0 ? (
+              <div className="cp-subpanel cp-reciprocity-panel">
+                <span className="cp-stat-label">
+                  Inseparable duos · reciprocity
+                </span>
+                <div className="cp-reciprocity-list">
+                  {inseparableDuos.slice(0, 3).map((pair) => (
+                    <div
+                      key={`${pair.primary.id}-${pair.partner.id}`}
+                      className="cp-reciprocity-badge"
+                    >
+                      <span className="cp-reciprocity-names">
+                        {pair.primary.display_name} ⇄ {pair.partner.display_name}
+                      </span>
+                      <span className="cp-reciprocity-meta">
+                        {fmt(pair.total)} replies · {pct(pair.reciprocity)} mutual
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ) : null}
+
             <RelationMap graph={checkpoint.relation_graph} />
           </div>
         );
       }
 
       case 4: {
+        const awards = checkpoint.superlatives ?? [];
+
+        return (
+          <div className="cp-slide">
+            <header className="cp-slide-head">
+              <span className="cp-kicker">Server Awards</span>
+              <h2 className="cp-slide-title">Superlatives &amp; Chat DNA</h2>
+            </header>
+
+            <div className="cp-awards-layout">
+              <div className="cp-awards-grid">
+                {awards.length > 0 ? (
+                  awards.slice(0, 6).map((award) => (
+                    <article key={award.id} className="cp-award-card">
+                      <div className="cp-award-head">
+                        <span className="cp-award-badge">
+                          <Trophy size={12} strokeWidth={1.5} aria-hidden="true" />
+                          {award.title}
+                        </span>
+                        <span className="cp-award-metric">
+                          {award.metric_label}
+                        </span>
+                      </div>
+                      <div className="cp-award-winner">
+                        <div className="cp-voice-avatar">
+                          <Avatar
+                            src={award.winner.avatar_url}
+                            name={award.winner.display_name}
+                            round
+                          />
+                        </div>
+                        <div className="cp-award-winner-copy">
+                          <strong>{award.winner.display_name}</strong>
+                          <span>{fmt(award.sample_size)} sample msgs</span>
+                        </div>
+                      </div>
+                      <p className="cp-award-tagline">{award.tagline}</p>
+                    </article>
+                  ))
+                ) : (
+                  <div className="cp-subpanel cp-awards-empty">
+                    <span className="cp-award-badge">
+                      <Award size={12} strokeWidth={1.5} aria-hidden="true" />
+                      Archive Awards
+                    </span>
+                    <p className="cp-quiet-note">
+                      Server superlative awards require a multi-author archive
+                      with extended Checkpoint metrics.
+                    </p>
+                  </div>
+                )}
+              </div>
+
+              <ChatDnaRadar axes={chatDnaAxes} />
+            </div>
+          </div>
+        );
+      }
+
+      case 5: {
+        const dynamics = checkpoint.dynamics;
+        const starters = dynamics?.conversation_starters ?? [];
+        const closers = dynamics?.conversation_closers ?? [];
+        const breakers = dynamics?.silence_breakers ?? [];
+        const fastest = dynamics?.fastest_responders?.[0] ?? null;
+        const pingPong = dynamics?.ping_pong_pairs?.[0] ?? null;
+        const monologue = dynamics?.longest_monologue ?? null;
+
+        return (
+          <div className="cp-slide">
+            <header className="cp-slide-head">
+              <span className="cp-kicker">Conversation Dynamics</span>
+              <h2 className="cp-slide-title">How threads start, bounce, and rest</h2>
+            </header>
+
+            <div className="cp-dynamics-grid">
+              <div className="cp-subpanel">
+                <span className="cp-stat-label">Thread starters</span>
+                {starters.length > 0 ? (
+                  <ul className="cp-mini-author-list">
+                    {starters.slice(0, 3).map((entry) => (
+                      <AuthorMiniRow
+                        key={entry.author.id}
+                        author={entry.author}
+                        meta={`${fmt(entry.count)} starts`}
+                      />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="cp-quiet-note">Not enough session breaks yet.</p>
+                )}
+              </div>
+
+              <div className="cp-subpanel">
+                <span className="cp-stat-label">Last word · closers</span>
+                {closers.length > 0 ? (
+                  <ul className="cp-mini-author-list">
+                    {closers.slice(0, 3).map((entry) => (
+                      <AuthorMiniRow
+                        key={entry.author.id}
+                        author={entry.author}
+                        meta={`${fmt(entry.count)} closes`}
+                      />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="cp-quiet-note">Not enough session breaks yet.</p>
+                )}
+              </div>
+
+              <div className="cp-subpanel">
+                <span className="cp-stat-label">Silence breakers</span>
+                {breakers.length > 0 ? (
+                  <ul className="cp-mini-author-list">
+                    {breakers.slice(0, 3).map((entry) => (
+                      <AuthorMiniRow
+                        key={entry.author.id}
+                        author={entry.author}
+                        meta={`${fmt(entry.revivals)}× · max ${formatDrought(
+                          entry.longest_gap_sec
+                        )}`}
+                      />
+                    ))}
+                  </ul>
+                ) : (
+                  <p className="cp-quiet-note">No long silence breaks recorded.</p>
+                )}
+              </div>
+
+              <div className="cp-subpanel">
+                <span className="cp-stat-label">Speed &amp; streaks</span>
+                <dl className="cp-habit-list cp-habit-list--tight">
+                  <div>
+                    <dt>Fastest responder</dt>
+                    <dd>
+                      {fastest
+                        ? `${fastest.author.display_name} · ${duration(
+                            fastest.median_reply_sec
+                          )}`
+                        : "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Ping-pong pair</dt>
+                    <dd>
+                      {pingPong
+                        ? `${pingPong.primary.display_name} ⇄ ${
+                            pingPong.partner.display_name
+                          } (${fmt(pingPong.exchanges)})`
+                        : "—"}
+                    </dd>
+                  </div>
+                  <div>
+                    <dt>Longest monologue</dt>
+                    <dd>
+                      {monologue
+                        ? `${monologue.author.display_name} · ${fmt(
+                            monologue.streak_count
+                          )} msgs`
+                        : "—"}
+                    </dd>
+                  </div>
+                </dl>
+              </div>
+            </div>
+
+            {circadian ? (
+              <ChronotypeStrip
+                hourlyCounts={circadian.hourlyCounts}
+                peakHour={circadian.peakHour}
+                sleepWindowLabel={circadian.sleepWindowLabel}
+                sleepStart={circadian.sleepStart}
+                sleepEnd={circadian.sleepEnd}
+                label={circadian.label}
+                peakWindow={circadian.peakWindow}
+                timezoneLabel={stats.timezone_label || "local"}
+              />
+            ) : null}
+          </div>
+        );
+      }
+
+      case 6: {
         const topReactions = stats.top_reactions.slice(0, 5);
         const topWords = stats.top_words.slice(0, 8);
         const topDomains = stats.top_domains.slice(0, 4);
         const hasCustomEmoji = topReactions.some((r) => Boolean(r.emoji_id));
         const maxWord = Math.max(1, ...topWords.map((w) => w.count));
+        const laughSig = checkpoint.content_gems?.laugh_signature ?? null;
+        const distinctiveWords =
+          checkpoint.content_gems?.distinctive_words ?? [];
 
         return (
           <div className="cp-slide">
             <header className="cp-slide-head">
-              <span className="cp-kicker">Emojis & Signature Words</span>
+              <span className="cp-kicker">Emojis &amp; Signature Words</span>
               <h2 className="cp-slide-title">How the room sounded</h2>
+              {laughSig ? (
+                <span className="cp-pill cp-pill--accent">
+                  <Sparkles size={13} strokeWidth={1.5} aria-hidden="true" />
+                  Laugh signature: {laughSig.label} ({fmt(laughSig.count)} ·{" "}
+                  {pct(laughSig.rate)})
+                </span>
+              ) : null}
             </header>
 
             {stats.reactions > 0 && topReactions.length > 0 ? (
@@ -1094,6 +1764,28 @@ export default function CheckpointViewer({
                 ) : (
                   <p className="cp-quiet-note">No recurring words indexed.</p>
                 )}
+
+                {distinctiveWords.length > 0 ? (
+                  <div className="cp-lift-block">
+                    <span className="cp-stat-label">
+                      Distinctive catchphrases · lift
+                    </span>
+                    <div className="cp-word-list">
+                      {distinctiveWords.slice(0, 6).map((itemWord) => (
+                        <span
+                          key={itemWord.word}
+                          className="cp-word-chip cp-word-chip--lift"
+                          title={`${fmt(itemWord.count)} uses · ${itemWord.lift.toFixed(
+                            1
+                          )}× lift`}
+                        >
+                          <span>{itemWord.word}</span>
+                          <sup>{itemWord.lift.toFixed(1)}×</sup>
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+                ) : null}
               </div>
 
               <div className="cp-subpanel">
@@ -1120,40 +1812,69 @@ export default function CheckpointViewer({
         );
       }
 
-      case 5: {
+      case 7: {
         const longest = checkpoint.highlights.longest;
         const first = checkpoint.highlights.first;
         const last = checkpoint.highlights.last;
+        const mostReacted = checkpoint.content_gems?.most_reacted ?? null;
+
+        const tabs: Array<[HighlightTab, string]> = [
+          ["longest", "Longest"],
+          ["first", "First"],
+          ["last", "Last"],
+        ];
+        if (mostReacted) {
+          tabs.push(["most_reacted", "Most Reacted"]);
+        }
+
+        const effectiveTab: HighlightTab =
+          highlightTab === "most_reacted" && !mostReacted
+            ? "longest"
+            : highlightTab;
 
         const activeMoment =
-          highlightTab === "longest"
-            ? longest
+          effectiveTab === "most_reacted"
+            ? mostReacted
               ? {
-                  author: longest.author_name,
-                  meta: `${fmt(longest.length)} characters`,
-                  content: longest.content,
+                  author: mostReacted.author_name,
+                  meta: `${fmt(mostReacted.reaction_count)} reactions · ${messageTimestamp(
+                    mostReacted.timestamp
+                  )}`,
+                  content: mostReacted.content,
+                  reactions: mostReacted.top_reactions,
                 }
               : null
-            : highlightTab === "first"
-              ? first
+            : effectiveTab === "longest"
+              ? longest
                 ? {
-                    author: first.author_name,
-                    meta: messageTimestamp(first.timestamp),
-                    content: first.content,
+                    author: longest.author_name,
+                    meta: `${fmt(longest.length)} characters`,
+                    content: longest.content,
+                    reactions: null,
                   }
                 : null
-              : last
-                ? {
-                    author: last.author_name,
-                    meta: messageTimestamp(last.timestamp),
-                    content: last.content,
-                  }
-                : null;
+              : effectiveTab === "first"
+                ? first
+                  ? {
+                      author: first.author_name,
+                      meta: messageTimestamp(first.timestamp),
+                      content: first.content,
+                      reactions: null,
+                    }
+                  : null
+                : last
+                  ? {
+                      author: last.author_name,
+                      meta: messageTimestamp(last.timestamp),
+                      content: last.content,
+                      reactions: null,
+                    }
+                  : null;
 
         return (
           <div className="cp-slide">
             <header className="cp-slide-head">
-              <span className="cp-kicker">Archetype & Highlight</span>
+              <span className="cp-kicker">Archetype &amp; Highlight</span>
               <h2 className="cp-slide-title">Signature of the archive</h2>
             </header>
 
@@ -1169,18 +1890,12 @@ export default function CheckpointViewer({
 
               <div className="cp-subpanel cp-highlight-card">
                 <div className="cp-highlight-tabs" role="tablist">
-                  {(
-                    [
-                      ["longest", "Longest"],
-                      ["first", "First"],
-                      ["last", "Last"],
-                    ] as const
-                  ).map(([key, label]) => (
+                  {tabs.map(([key, label]) => (
                     <button
                       key={key}
                       type="button"
                       role="tab"
-                      aria-selected={highlightTab === key}
+                      aria-selected={effectiveTab === key}
                       className="cp-tab-chip"
                       onClick={() => {
                         setPlaying(false);
@@ -1201,7 +1916,7 @@ export default function CheckpointViewer({
                     <p className="cp-moment-quote">
                       {activeMoment.content.trim() ? (
                         <MessageMarkdown
-                          key={highlightTab}
+                          key={effectiveTab}
                           content={excerpt(activeMoment.content, 220)}
                           inline
                         />
@@ -1209,6 +1924,25 @@ export default function CheckpointViewer({
                         "No text content in this message."
                       )}
                     </p>
+                    {activeMoment.reactions &&
+                    activeMoment.reactions.length > 0 ? (
+                      <div className="cp-reacted-chips">
+                        {activeMoment.reactions.slice(0, 6).map((r, i) => (
+                          <span
+                            key={`${r.emoji_id ?? r.emoji}-${i}`}
+                            className="cp-reacted-chip"
+                            title={r.emoji}
+                          >
+                            <CheckpointEmoji
+                              emoji={r.emoji}
+                              emojiId={r.emoji_id}
+                              size={32}
+                            />
+                            <span>{fmt(r.count)}</span>
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
                   </div>
                 ) : (
                   <p className="cp-quiet-note">
@@ -1221,9 +1955,142 @@ export default function CheckpointViewer({
         );
       }
 
-      case 6:
+      case 8: {
+        const drought = stats.longest_gap ?? null;
+        const peakHour = checkpoint.time_records?.peak_single_hour ?? null;
+        const cursedHours = checkpoint.extras?.cursed_hours ?? null;
+        const milestones = checkpoint.extras?.milestones ?? [];
+
+        const midnightShare = (() => {
+          if (checkpoint.time_records) {
+            return checkpoint.time_records.midnight_to_5am_share;
+          }
+          if (!stats.clock.length || stats.total === 0) return null;
+          let count = 0;
+          for (const cell of stats.clock) {
+            if (cell.hour >= 0 && cell.hour < 5) count += cell.count;
+          }
+          return count / stats.total;
+        })();
+
+        const midnightCount = checkpoint.time_records?.midnight_to_5am_count;
+
+        return (
+          <div className="cp-slide">
+            <header className="cp-slide-head">
+              <span className="cp-kicker">Records &amp; Time Capsule</span>
+              <h2 className="cp-slide-title">Extremes &amp; archive milestones</h2>
+            </header>
+
+            <div className="cp-kpi-grid">
+              <div className="cp-stat-tile">
+                <span className="cp-stat-label">Longest drought</span>
+                <strong className="cp-stat-value">
+                  {drought ? formatDrought(drought.seconds) : "—"}
+                </strong>
+                <span className="cp-stat-sub">
+                  {drought
+                    ? `${shortDate(drought.from)} → ${shortDate(drought.to)}`
+                    : "no silence gap recorded"}
+                </span>
+              </div>
+
+              <div className="cp-stat-tile">
+                <span className="cp-stat-label">Peak 1h chaos</span>
+                <strong className="cp-stat-value">
+                  {peakHour ? `${fmt(peakHour.count)} msgs` : "—"}
+                </strong>
+                <span className="cp-stat-sub">
+                  {peakHour
+                    ? `${peakHour.hour_bucket}${
+                        peakHour.top_channel
+                          ? ` · #${peakHour.top_channel}`
+                          : ""
+                      }`
+                    : "extended hourly record unavailable"}
+                </span>
+              </div>
+
+              <div className="cp-stat-tile">
+                <span className="cp-stat-label">
+                  Sleep window · Ghost town hour
+                </span>
+                <strong className="cp-stat-value">
+                  {cursedHours ? cursedHours.sleep_window : "—"}
+                </strong>
+                <span className="cp-stat-sub">
+                  {cursedHours
+                    ? `Quietest hour: ${formatHour(cursedHours.ghost_town_hour)}`
+                    : "no quiet-hour record"}
+                </span>
+              </div>
+
+              <div className="cp-stat-tile">
+                <span className="cp-stat-label">Midnight–05:00 ratio</span>
+                <strong className="cp-stat-value">
+                  {midnightShare !== null ? pct(midnightShare) : "—"}
+                </strong>
+                <span className="cp-stat-sub">
+                  {midnightCount !== undefined
+                    ? `${fmt(midnightCount)} after-midnight messages`
+                    : "after-midnight activity share"}
+                </span>
+              </div>
+            </div>
+
+            <div className="cp-subpanel">
+              <div className="cp-sparkline-head">
+                <span>Archive milestone messages</span>
+                <span>
+                  <Zap size={12} strokeWidth={1.5} aria-hidden="true" />{" "}
+                  {milestones.length > 0
+                    ? `${milestones.length} checkpoints`
+                    : "Time capsule"}
+                </span>
+              </div>
+              {milestones.length > 0 ? (
+                <ol className="cp-milestone-list">
+                  {milestones.slice(0, 5).map((entry) => (
+                    <li
+                      key={`${entry.threshold}-${entry.message.id}`}
+                      className="cp-milestone-item"
+                    >
+                      <div className="cp-milestone-head">
+                        <span className="cp-milestone-tag">
+                          #{fmt(entry.threshold)}
+                        </span>
+                        <span className="cp-milestone-meta">
+                          <strong>{entry.message.author_name}</strong> ·{" "}
+                          {messageTimestamp(entry.message.timestamp)}
+                        </span>
+                      </div>
+                      <p className="cp-milestone-quote">
+                        {entry.message.content.trim() ? (
+                          <MessageMarkdown
+                            content={excerpt(entry.message.content, 160)}
+                            inline
+                          />
+                        ) : (
+                          "No text content in this message."
+                        )}
+                      </p>
+                    </li>
+                  ))}
+                </ol>
+              ) : (
+                <p className="cp-quiet-note">
+                  Milestone message excerpts are unavailable or redacted in this
+                  view.
+                </p>
+              )}
+            </div>
+          </div>
+        );
+      }
+
+      case 9:
       default: {
-        const cardMetrics = buildCheckpointCardMetrics(checkpoint);
+        if (!cardMetrics) return null;
         const topEmojis = stats.top_reactions.slice(0, 3);
 
         return (
@@ -1531,7 +2398,12 @@ export default function CheckpointViewer({
             Slide {slide + 1} of {SLIDE_COUNT}: {SLIDE_TITLES[slide]}
           </div>
 
-          <div className="cp-progress" role="tablist" aria-label="Slides">
+          <div
+            className="cp-progress"
+            role="tablist"
+            aria-label="Slides"
+            style={{ "--cp-slide-count": SLIDE_COUNT } as CSSProperties}
+          >
             {SLIDE_TITLES.map((title, idx) => {
               const isCompleted = idx < slide;
               const isActive = idx === slide;
@@ -1660,7 +2532,11 @@ export default function CheckpointViewer({
             <article
               key={title}
               className={`cp-grid-card${
-                idx === 2 || idx === 3 || idx === SLIDE_COUNT - 1
+                idx === 3 ||
+                idx === 4 ||
+                idx === 5 ||
+                idx === 8 ||
+                idx === SLIDE_COUNT - 1
                   ? " cp-grid-card--wide"
                   : ""
               }`}

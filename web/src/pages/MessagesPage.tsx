@@ -1,6 +1,8 @@
 import {
+  memo,
   useCallback,
   useEffect,
+  useMemo,
   useRef,
   useState,
 } from "react";
@@ -25,7 +27,7 @@ import MessageStickers from "../components/MessageStickers";
 import PostingClock, { type ClockSelection } from "../charts/PostingClock";
 import MessageMarkdown from "../components/MessageMarkdown";
 import SelectMenu from "../components/SelectMenu";
-import { api } from "../api";
+import { api, isAbortError } from "../api";
 import {
   authorLabel,
   discordMessageUrl,
@@ -34,6 +36,7 @@ import {
 import { compact, fmt } from "../lib/format";
 import type {
   ExplorerEmbed,
+  ExplorerMessage,
   ExportDetailResponse,
   ExportFilters,
   MessageContentKind,
@@ -199,6 +202,112 @@ function ReactionChip({
   );
 }
 
+interface MessageRowProps {
+  message: ExplorerMessage;
+  selected: boolean;
+  serverScope: boolean;
+  onSelect: (id: string) => void;
+}
+
+const MessageRow = memo(function MessageRow({
+  message,
+  selected,
+  serverScope,
+  onSelect,
+}: MessageRowProps) {
+  return (
+    <div
+      role="button"
+      tabIndex={0}
+      className={`message-row${selected ? " message-row--active" : ""}`}
+      onClick={(event) => {
+        if ((event.target as HTMLElement).closest("a, button")) {
+          return;
+        }
+        onSelect(message.id);
+      }}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget) return;
+        if (event.key === "Enter" || event.key === " ") {
+          event.preventDefault();
+          onSelect(message.id);
+        }
+      }}
+      aria-pressed={selected}
+    >
+      <Avatar
+        src={message.author_avatar_url}
+        name={authorLabel(message)}
+        round
+      />
+      <div className="message-row-body">
+        <div className="message-row-head">
+          <strong>{authorLabel(message)}</strong>
+          {message.author_bot ? (
+            <span className="message-badge">bot</span>
+          ) : null}
+          <span className="message-time">
+            {messageTimestamp(message.timestamp)}
+          </span>
+          {serverScope && message.channel_name ? (
+            <span className="message-channel">#{message.channel_name}</span>
+          ) : null}
+        </div>
+        {message.content ? (
+          <MessageMarkdown
+            content={message.content}
+            mentions={message.mentions}
+            className="message-content"
+          />
+        ) : message.stickers?.length || message.embeds?.length ? null : (
+          <span className="message-content message-empty">no text content</span>
+        )}
+        {message.stickers?.length ? (
+          <MessageStickers stickers={message.stickers} />
+        ) : null}
+        {message.embeds?.length ? (
+          <MessageEmbeds embeds={message.embeds} />
+        ) : null}
+        <div className="message-row-foot">
+          {message.attachment_count ? (
+            <span>
+              <Paperclip size={13} strokeWidth={1.5} aria-hidden="true" />
+              {fmt(message.attachment_count)}
+            </span>
+          ) : null}
+          {message.reactions?.length ? (
+            <span className="message-reactions">
+              {message.reactions.slice(0, 6).map((reaction, i) => (
+                <ReactionChip
+                  key={`${reaction.emoji_id ?? reaction.emoji}-${i}`}
+                  emoji={reaction.emoji}
+                  emojiId={reaction.emoji_id}
+                  count={reaction.count}
+                />
+              ))}
+              {message.reactions.length > 6 ? (
+                <span className="message-reaction">
+                  +{message.reactions.length - 6}
+                </span>
+              ) : null}
+            </span>
+          ) : message.reaction_count ? (
+            <span>
+              <Smile size={13} strokeWidth={1.5} aria-hidden="true" />
+              {fmt(message.reaction_count)}
+            </span>
+          ) : null}
+          {message.reply_to_id ? <span>reply</span> : null}
+          {message.edited ? <span>edited</span> : null}
+          {message.content_length > 1200 ? (
+            <span>{fmt(message.content_length)} chars</span>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+});
+
 function rawReaction(
   reaction: NonNullable<RawMessage["reactions"]>[number]
 ): { name: string; emojiId: string | null } {
@@ -239,9 +348,18 @@ export default function MessagesPage({
   const [clockCells, setClockCells] = useState<
     Array<{ weekday: number; hour: number; count: number }>
   >([]);
+  const [clockLoading, setClockLoading] = useState(false);
   const [clockOpen, setClockOpen] = useState(false);
   const searchRef = useRef<HTMLInputElement>(null);
   const listTopRef = useRef<HTMLDivElement>(null);
+
+  const clockSelection: ClockSelection | null = useMemo(
+    () =>
+      filters.weekday !== undefined && filters.hour !== undefined
+        ? { weekday: filters.weekday, hour: filters.hour }
+        : null,
+    [filters.weekday, filters.hour]
+  );
 
   const loadDetail = useCallback(async () => {
     try {
@@ -275,36 +393,53 @@ export default function MessagesPage({
     };
   }, [loadDetail, pollKey]);
 
+  const clockVisible = clockOpen || Boolean(clockSelection);
+
   useEffect(() => {
-    if (detail?.export.status !== "ready") {
-      setClockCells([]);
+    if (detail?.export.status !== "ready" || !clockVisible) {
+      if (detail?.export.status !== "ready") {
+        setClockCells([]);
+      }
+      setClockLoading(false);
       return undefined;
     }
     let cancelled = false;
+    const controller = new AbortController();
+    setClockLoading(true);
     const timer = window.setTimeout(() => {
       api
-        .exportStats(exportId, {
-          q: filters.q,
-          author: filters.author,
-          channel: filters.channel,
-          from: filters.from,
-          to: filters.to,
-          content: filters.content,
-        })
+        .exportStats(
+          exportId,
+          {
+            q: filters.q,
+            author: filters.author,
+            channel: filters.channel,
+            from: filters.from,
+            to: filters.to,
+            content: filters.content,
+          },
+          controller.signal
+        )
         .then((data) => {
           if (!cancelled) setClockCells(data.stats.clock);
         })
-        .catch(() => {
-          if (!cancelled) setClockCells([]);
+        .catch((err) => {
+          if (cancelled || isAbortError(err)) return;
+          setClockCells([]);
+        })
+        .finally(() => {
+          if (!cancelled) setClockLoading(false);
         });
     }, 180);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
+      controller.abort();
     };
   }, [
     exportId,
     detail?.export.status,
+    clockVisible,
     filters.q,
     filters.author,
     filters.channel,
@@ -335,20 +470,28 @@ export default function MessagesPage({
   useEffect(() => {
     if (detail?.export.status !== "ready") return undefined;
     let cancelled = false;
+    const controller = new AbortController();
     api
-      .exportMessages(exportId, filters, offset, PAGE_SIZE, order)
+      .exportMessages(
+        exportId,
+        filters,
+        offset,
+        PAGE_SIZE,
+        order,
+        controller.signal
+      )
       .then((data) => {
         if (cancelled) return;
         setPage(data);
         setPageError(null);
       })
       .catch((err) => {
-        if (!cancelled) {
-          setPageError(err instanceof Error ? err.message : String(err));
-        }
+        if (cancelled || isAbortError(err)) return;
+        setPageError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [detail?.export.status, exportId, filters, offset, order]);
 
@@ -358,20 +501,21 @@ export default function MessagesPage({
       return undefined;
     }
     let cancelled = false;
+    const controller = new AbortController();
     setSelected(null);
     setSelectedError(null);
     api
-      .exportMessage(exportId, selectedId)
+      .exportMessage(exportId, selectedId, controller.signal)
       .then((data) => {
         if (!cancelled) setSelected(data.message as RawMessage);
       })
       .catch((err) => {
-        if (!cancelled) {
-          setSelectedError(err instanceof Error ? err.message : String(err));
-        }
+        if (cancelled || isAbortError(err)) return;
+        setSelectedError(err instanceof Error ? err.message : String(err));
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [exportId, selectedId]);
 
@@ -389,6 +533,59 @@ export default function MessagesPage({
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, []);
+
+  const handleSelectMessage = useCallback((id: string) => {
+    setSelectedId(id);
+  }, []);
+
+  const facets = detail?.facets ?? null;
+
+  const authorOptions = useMemo(
+    () => [
+      { value: "", label: "All authors" },
+      ...(facets?.authors ?? []).map((author) => ({
+        value: author.id,
+        label: `${author.name} (${fmt(author.count)})`,
+      })),
+    ],
+    [facets?.authors]
+  );
+
+  const channelOptions = useMemo(
+    () => [
+      { value: "", label: "All channels" },
+      ...(facets?.channels ?? []).map((channel) => ({
+        value: channel.id,
+        label: `#${channel.name} (${fmt(channel.count)})`,
+      })),
+    ],
+    [facets?.channels]
+  );
+
+  const contentOptions = useMemo(() => {
+    const contentCounts = new Map(
+      (facets?.content ?? []).map((facet) => [facet.id, facet.count])
+    );
+    return [
+      { value: "", label: "Any content" },
+      ...CONTENT_LABELS.filter(
+        (entry) => (contentCounts.get(entry.id) ?? 0) > 0
+      ).map((entry) => ({
+        value: entry.id,
+        label: `${entry.label} · ${fmt(contentCounts.get(entry.id) ?? 0)}`,
+      })),
+    ];
+  }, [facets?.content]);
+
+  const memoizedDetailMentions = useMemo(
+    () => detailMentions(selected?.mentions),
+    [selected?.mentions]
+  );
+
+  const memoizedDetailEmbeds = useMemo(
+    () => detailEmbeds(selected?.embeds),
+    [selected?.embeds]
+  );
 
   function changeFilter(patch: Partial<ExportFilters>) {
     setFilters((current) => ({ ...current, ...patch }));
@@ -505,35 +702,8 @@ export default function MessagesPage({
     );
   }
 
-  const facets = detail.facets;
-  const authorOptions = [
-    { value: "", label: "All authors" },
-    ...(facets?.authors ?? []).map((author) => ({
-      value: author.id,
-      label: `${author.name} (${fmt(author.count)})`,
-    })),
-  ];
-  const channelOptions = [
-    { value: "", label: "All channels" },
-    ...(facets?.channels ?? []).map((channel) => ({
-      value: channel.id,
-      label: `#${channel.name} (${fmt(channel.count)})`,
-    })),
-  ];
   const serverScope =
     item.metadata?.mode === "server" || (facets?.channels.length ?? 0) > 1;
-  const contentCounts = new Map(
-    (facets?.content ?? []).map((facet) => [facet.id, facet.count])
-  );
-  const contentOptions = [
-    { value: "", label: "Any content" },
-    ...CONTENT_LABELS.filter(
-      (entry) => (contentCounts.get(entry.id) ?? 0) > 0
-    ).map((entry) => ({
-      value: entry.id,
-      label: `${entry.label} · ${fmt(contentCounts.get(entry.id) ?? 0)}`,
-    })),
-  ];
   const total = page?.total ?? 0;
   const pageNumber = Math.floor(offset / PAGE_SIZE) + 1;
   const pageCount = Math.max(1, Math.ceil(total / PAGE_SIZE));
@@ -547,10 +717,6 @@ export default function MessagesPage({
       filters.weekday !== undefined ||
       filters.hour !== undefined
   );
-  const clockSelection: ClockSelection | null =
-    filters.weekday !== undefined && filters.hour !== undefined
-      ? { weekday: filters.weekday, hour: filters.hour }
-      : null;
   const jumpUrl = selected
     ? discordMessageUrl(
         item.metadata,
@@ -673,16 +839,16 @@ export default function MessagesPage({
         ) : null}
       </section>
 
-      {detail.export.status === "ready" && clockCells.length ? (
+      {detail.export.status === "ready" ? (
         <section className="message-clock" aria-label="Filter by posting time">
           <div className="message-clock-bar">
             <button
               type="button"
               className="soft-button"
-              aria-expanded={clockOpen || Boolean(clockSelection)}
+              aria-expanded={clockVisible}
               onClick={() => setClockOpen((value) => !value)}
             >
-              {clockOpen || clockSelection
+              {clockVisible
                 ? "Hide posting clock"
                 : "Filter by posting time"}
             </button>
@@ -696,12 +862,20 @@ export default function MessagesPage({
               </button>
             ) : null}
           </div>
-          {clockOpen || clockSelection ? (
-            <PostingClock
-              cells={clockCells}
-              selected={clockSelection}
-              onSelect={selectClock}
-            />
+          {clockVisible ? (
+            clockCells.length ? (
+              <PostingClock
+                cells={clockCells}
+                selected={clockSelection}
+                onSelect={selectClock}
+              />
+            ) : (
+              <p className="note-line">
+                {clockLoading
+                  ? "Loading posting clock…"
+                  : "No timed messages in this filter."}
+              </p>
+            )
           ) : null}
         </section>
       ) : null}
@@ -728,113 +902,13 @@ export default function MessagesPage({
           {page?.messages.length ? (
             <div className="message-list">
               {page.messages.map((message) => (
-                <div
+                <MessageRow
                   key={message.id}
-                  role="button"
-                  tabIndex={0}
-                  className={`message-row${
-                    selectedId === message.id ? " message-row--active" : ""
-                  }`}
-                  onClick={(event) => {
-                    if ((event.target as HTMLElement).closest("a, button")) {
-                      return;
-                    }
-                    setSelectedId(message.id);
-                  }}
-                  onKeyDown={(event) => {
-                    if (event.target !== event.currentTarget) return;
-                    if (event.key === "Enter" || event.key === " ") {
-                      event.preventDefault();
-                      setSelectedId(message.id);
-                    }
-                  }}
-                  aria-pressed={selectedId === message.id}
-                >
-                  <Avatar
-                    src={message.author_avatar_url}
-                    name={authorLabel(message)}
-                    round
-                  />
-                  <div className="message-row-body">
-                    <div className="message-row-head">
-                      <strong>{authorLabel(message)}</strong>
-                      {message.author_bot ? (
-                        <span className="message-badge">bot</span>
-                      ) : null}
-                      <span className="message-time">
-                        {messageTimestamp(message.timestamp)}
-                      </span>
-                      {serverScope && message.channel_name ? (
-                        <span className="message-channel">
-                          #{message.channel_name}
-                        </span>
-                      ) : null}
-                    </div>
-                    {message.content ? (
-                      <MessageMarkdown
-                        content={message.content}
-                        mentions={message.mentions}
-                        className="message-content"
-                      />
-                    ) : message.stickers?.length ||
-                      message.embeds?.length ? null : (
-                      <span className="message-content message-empty">
-                        no text content
-                      </span>
-                    )}
-                    {message.stickers?.length ? (
-                      <MessageStickers stickers={message.stickers} />
-                    ) : null}
-                    {message.embeds?.length ? (
-                      <MessageEmbeds embeds={message.embeds} />
-                    ) : null}
-                    <div className="message-row-foot">
-                      {message.attachment_count ? (
-                        <span>
-                          <Paperclip
-                            size={13}
-                            strokeWidth={1.5}
-                            aria-hidden="true"
-                          />
-                          {fmt(message.attachment_count)}
-                        </span>
-                      ) : null}
-                      {message.reactions?.length ? (
-                        <span className="message-reactions">
-                          {message.reactions.slice(0, 6).map((reaction, i) => (
-                            <ReactionChip
-                              key={`${reaction.emoji_id ?? reaction.emoji}-${i}`}
-                              emoji={reaction.emoji}
-                              emojiId={reaction.emoji_id}
-                              count={reaction.count}
-                            />
-                          ))}
-                          {message.reactions.length > 6 ? (
-                            <span className="message-reaction">
-                              +{message.reactions.length - 6}
-                            </span>
-                          ) : null}
-                        </span>
-                      ) : message.reaction_count ? (
-                        <span>
-                          <Smile
-                            size={13}
-                            strokeWidth={1.5}
-                            aria-hidden="true"
-                          />
-                          {fmt(message.reaction_count)}
-                        </span>
-                      ) : null}
-                      {message.reply_to_id ? <span>reply</span> : null}
-                      {message.edited ? <span>edited</span> : null}
-                      {message.content_length > 1200 ? (
-                        <span>
-                          {fmt(message.content_length)} chars
-                        </span>
-                      ) : null}
-                    </div>
-                  </div>
-                </div>
+                  message={message}
+                  selected={selectedId === message.id}
+                  serverScope={serverScope}
+                  onSelect={handleSelectMessage}
+                />
               ))}
             </div>
           ) : (
@@ -944,7 +1018,7 @@ export default function MessagesPage({
                 {selected.content ? (
                   <MessageMarkdown
                     content={selected.content}
-                    mentions={detailMentions(selected.mentions)}
+                    mentions={memoizedDetailMentions}
                     className="message-detail-content"
                   />
                 ) : (
@@ -960,11 +1034,11 @@ export default function MessagesPage({
                   </div>
                 ) : null}
 
-                {selected.mentions?.length ? (
+                {memoizedDetailMentions.length ? (
                   <div className="message-detail-block">
                     <h3>Mentioned</h3>
                     <div className="message-mentions">
-                      {detailMentions(selected.mentions).map((mention) => (
+                      {memoizedDetailMentions.map((mention) => (
                         <span
                           className="message-mention"
                           key={mention.id}
@@ -1056,11 +1130,11 @@ export default function MessagesPage({
                   </div>
                 ) : null}
 
-                {selected.embeds?.length ? (
+                {memoizedDetailEmbeds.length ? (
                   <div className="message-detail-block">
                     <h3>Link previews</h3>
                     <MessageEmbeds
-                      embeds={detailEmbeds(selected.embeds)}
+                      embeds={memoizedDetailEmbeds}
                       limit={4}
                       className="message-embeds--detail"
                     />

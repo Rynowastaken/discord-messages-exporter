@@ -15,10 +15,10 @@ import { once } from "node:events";
 import {
   createReadStream,
   createWriteStream,
-  existsSync,
   realpathSync,
 } from "node:fs";
 import {
+  access,
   copyFile,
   cp,
   mkdir,
@@ -36,14 +36,23 @@ import {
   type ServerResponse,
 } from "node:http";
 import { basename, extname, join, resolve, sep } from "node:path";
+import { finished } from "node:stream/promises";
 import { fileURLToPath } from "node:url";
-import { parseArgs } from "node:util";
+import { parseArgs, promisify } from "node:util";
+import {
+  brotliCompress,
+  brotliCompressSync,
+  constants as zlibConstants,
+  createBrotliCompress,
+  createGzip,
+  gzip,
+  gzipSync,
+} from "node:zlib";
 import { DIST_DIR, DIST_SHARE_DIR, RUNS_DIR } from "./paths.js";
 import {
   clearStoredToken,
   initTokenStorage,
   readStoredToken,
-  tokenStorage,
   writeStoredToken,
 } from "./token-store.js";
 import {
@@ -100,9 +109,9 @@ import { VERSION } from "../src/version.js";
 import {
   configuredOutputDir,
   currentSettings,
+  getBackgroundInfo,
   loadSettings,
   MAX_SETTINGS_BODY,
-  readBackground,
   saveSettings,
 } from "./settings.js";
 import { checkForUpdates } from "./updates.js";
@@ -415,6 +424,7 @@ export class Job {
   private rangesRefreshing = false;
   private multiRefreshing = false;
   private outputSizeBytes: number | null = null;
+  private doneMarkerCache = new Map<string, RangePayload>();
 
   constructor(payload: Json) {
     this.id = randomBytes(6).toString("hex");
@@ -467,17 +477,24 @@ export class Job {
     }
     const items: RangePayload[] = [];
     for (const name of names.filter((entry) => entry.endsWith(".done")).sort()) {
+      const cached = this.doneMarkerCache.get(name);
+      if (cached) {
+        items.push({ ...cached });
+        continue;
+      }
       try {
         const data = JSON.parse(
           await readFile(join(doneDir, name), "utf8")
         ) as Json;
-        items.push({
+        const parsed: RangePayload = {
           index: asInt(data.index ?? data.idx, items.length, 0, 1_000_000),
           lo: data.lo === undefined ? null : text(data.lo),
           hi: data.hi === undefined ? null : text(data.hi),
           pages: asInt(data.pages, 0, 0, 100_000_000),
           matched: asInt(data.matched, 0, 0, 100_000_000),
-        });
+        };
+        this.doneMarkerCache.set(name, parsed);
+        items.push({ ...parsed });
       } catch {
         // A corrupt marker is ignored, exactly as in the crawler.
       }
@@ -723,6 +740,7 @@ export class Job {
     this.finishedAt = null;
     this.throughput = [];
     this.throughputCompactAt = 900;
+    this.doneMarkerCache.clear();
     console.log(`[job ${this.id}] resuming · ${this.label()}`);
     this.start();
     return true;
@@ -966,7 +984,11 @@ export class Job {
     for (let index = 0; index < 1000; index += 1) {
       const name = index === 0 ? label : `${label} (${index + 1})`;
       const candidate = join(root, name);
-      if (!existsSync(candidate)) return candidate;
+      try {
+        await access(candidate);
+      } catch {
+        return candidate;
+      }
     }
     return join(root, `${label} ${this.id}`);
   }
@@ -982,10 +1004,19 @@ export class Job {
       await mkdir(folder, { recursive: true });
       await copyFile(this.outPath, join(folder, "messages.json"));
       const attachmentDir = join(this.jobDir, "attachments");
-      if (this.config.download_attachments && existsSync(attachmentDir)) {
-        await cp(attachmentDir, join(folder, "attachments"), {
-          recursive: true,
-        });
+      if (this.config.download_attachments) {
+        let hasAttachments = false;
+        try {
+          await access(attachmentDir);
+          hasAttachments = true;
+        } catch {
+          hasAttachments = false;
+        }
+        if (hasAttachments) {
+          await cp(attachmentDir, join(folder, "attachments"), {
+            recursive: true,
+          });
+        }
       }
       this.savedTo = folder;
       this.saveError = null;
@@ -1441,9 +1472,130 @@ class HttpRequestError extends Error {
   }
 }
 
+const BODY_READ_TIMEOUT_MS = 30_000;
+const COMPRESS_MIN_BYTES = 1024;
+const COMPRESSIBLE_STATIC_EXTS = new Set([
+  ".js",
+  ".mjs",
+  ".css",
+  ".html",
+  ".svg",
+  ".json",
+  ".map",
+  ".txt",
+]);
+
+const brotliCompressAsync = promisify(brotliCompress);
+const gzipAsync = promisify(gzip);
+const REQUEST_BY_RESPONSE = new WeakMap<ServerResponse, IncomingMessage>();
+
+type CompressionEncoding = "br" | "gzip" | null;
+
+function isAlreadyCompressedMime(contentType: string): boolean {
+  const mime = contentType.split(";")[0].trim().toLowerCase();
+  if (mime === "image/svg+xml") return false;
+  return (
+    mime.startsWith("image/") ||
+    mime.startsWith("video/") ||
+    mime.startsWith("audio/") ||
+    mime === "font/woff2"
+  );
+}
+
+function chooseEncoding(
+  req: IncomingMessage | undefined,
+  contentType?: string
+): CompressionEncoding {
+  if (!req) return null;
+  if (contentType && isAlreadyCompressedMime(contentType)) return null;
+  const header = req.headers["accept-encoding"];
+  if (typeof header !== "string" || !header) return null;
+  let brAllowed = false;
+  let gzipAllowed = false;
+  for (const part of header.split(",")) {
+    const [rawName, ...params] = part.trim().toLowerCase().split(";");
+    const name = rawName.trim();
+    if (name !== "br" && name !== "gzip") continue;
+    let q = 1;
+    for (const param of params) {
+      const [k, v] = param.trim().split("=");
+      if (k?.trim() === "q" && v !== undefined) {
+        const parsed = Number.parseFloat(v.trim());
+        if (Number.isFinite(parsed)) q = parsed;
+      }
+    }
+    if (q <= 0) continue;
+    if (name === "br") brAllowed = true;
+    if (name === "gzip") gzipAllowed = true;
+  }
+  if (brAllowed) return "br";
+  if (gzipAllowed) return "gzip";
+  return null;
+}
+
+function compressBufferSync(
+  body: Buffer,
+  req: IncomingMessage | undefined,
+  contentType: string
+): { body: Buffer; encoding: CompressionEncoding } {
+  if (body.length < COMPRESS_MIN_BYTES) {
+    return { body, encoding: null };
+  }
+  const encoding = chooseEncoding(req, contentType);
+  if (!encoding) return { body, encoding: null };
+  if (encoding === "br") {
+    return {
+      body: brotliCompressSync(body, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+      }),
+      encoding,
+    };
+  }
+  return { body: gzipSync(body, { level: 5 }), encoding };
+}
+
+async function compressBufferAsync(
+  body: Buffer,
+  req: IncomingMessage | undefined,
+  contentType: string
+): Promise<{ body: Buffer; encoding: CompressionEncoding }> {
+  if (body.length < COMPRESS_MIN_BYTES) {
+    return { body, encoding: null };
+  }
+  const encoding = chooseEncoding(req, contentType);
+  if (!encoding) return { body, encoding: null };
+  if (encoding === "br") {
+    return {
+      body: await brotliCompressAsync(body, {
+        params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+      }),
+      encoding,
+    };
+  }
+  return { body: await gzipAsync(body, { level: 5 }), encoding };
+}
+
+function weakEtag(size: number, mtimeMs: number): string {
+  return `W/"${size.toString(16)}-${Math.trunc(mtimeMs).toString(16)}"`;
+}
+
+function matchesIfNoneMatch(req: IncomingMessage, etag: string): boolean {
+  const header = req.headers["if-none-match"];
+  if (typeof header !== "string" || !header) return false;
+  const trimmed = header.trim();
+  if (trimmed === "*") return true;
+  const target = etag.replace(/^W\//, "");
+  for (const part of trimmed.split(",")) {
+    const candidate = part.trim().replace(/^W\//, "");
+    if (candidate === target) return true;
+  }
+  return false;
+}
+
 async function readJson(
   req: IncomingMessage,
-  limit = MAX_BODY
+  limit = MAX_BODY,
+  timeoutMs = BODY_READ_TIMEOUT_MS
 ): Promise<Json> {
   const declared = Number.parseInt(
     text(req.headers["content-length"]),
@@ -1451,22 +1603,50 @@ async function readJson(
   );
   if (Number.isFinite(declared)) {
     if (declared > limit) {
-      req.resume();
       throw new HttpRequestError(413, "request body is too large");
     }
     if (declared <= 0) return {};
   }
+  if (req.readableEnded) return {};
   const chunks: Buffer[] = [];
   let size = 0;
-  for await (const chunk of req) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    size += buffer.length;
-    if (size > limit) {
-      req.resume();
-      throw new HttpRequestError(413, "request body is too large");
-    }
-    chunks.push(buffer);
-  }
+  await new Promise<void>((resolveBody, rejectBody) => {
+    let settled = false;
+    const done = (err?: Error) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      req.off("data", onData);
+      req.off("end", onEnd);
+      req.off("error", onError);
+      req.off("aborted", onAborted);
+      if (err) rejectBody(err);
+      else resolveBody();
+    };
+    const timer = setTimeout(() => {
+      req.pause();
+      done(new HttpRequestError(408, "request body timed out"));
+    }, timeoutMs);
+    timer.unref?.();
+    const onData = (chunk: Buffer | string) => {
+      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      size += buffer.length;
+      if (size > limit) {
+        req.pause();
+        done(new HttpRequestError(413, "request body is too large"));
+        return;
+      }
+      chunks.push(buffer);
+    };
+    const onEnd = () => done();
+    const onError = (err: Error) => done(err);
+    const onAborted = () =>
+      done(new HttpRequestError(400, "request aborted"));
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+  });
   if (!size) return {};
   try {
     const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8")) as unknown;
@@ -1498,15 +1678,32 @@ const CONTENT_TYPES: Record<string, string> = {
   ".txt": "text/plain; charset=utf-8",
 };
 
-function sendJson(res: ServerResponse, payload: unknown, status = 200): void {
-  const body = Buffer.from(JSON.stringify(payload), "utf8");
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
+function sendJson(
+  res: ServerResponse,
+  payload: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>
+): void {
+  const contentType = "application/json; charset=utf-8";
+  const raw = Buffer.from(JSON.stringify(payload), "utf8");
+  const { body, encoding } = compressBufferSync(
+    raw,
+    REQUEST_BY_RESPONSE.get(res),
+    contentType
+  );
+  const headers: Record<string, string> = {
+    "Content-Type": contentType,
     "Content-Length": String(body.length),
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
     "Referrer-Policy": "no-referrer",
-  });
+    ...extraHeaders,
+  };
+  if (encoding) {
+    headers["Content-Encoding"] = encoding;
+    headers.Vary = "Accept-Encoding";
+  }
+  res.writeHead(status, headers);
   res.end(body);
 }
 
@@ -1516,23 +1713,84 @@ function streamFile(
   size: number,
   headers: Record<string, string>
 ): void {
-  res.writeHead(200, {
-    ...headers,
-    "Content-Length": String(size),
-    "X-Content-Type-Options": "nosniff",
-  });
   const stream = createReadStream(filePath);
   res.on("close", () => {
     if (!res.writableEnded) stream.destroy();
   });
+  res.on("error", () => {
+    stream.destroy();
+  });
   stream.on("error", () => {
-    if (!res.headersSent) {
+    if (!res.headersSent && !res.destroyed) {
       apiError(res, "could not read file", 500);
-    } else {
+    } else if (!res.destroyed) {
       res.destroy();
     }
   });
-  stream.pipe(res);
+  stream.once("open", () => {
+    if (res.destroyed) {
+      stream.destroy();
+      return;
+    }
+    res.writeHead(200, {
+      ...headers,
+      "Content-Length": String(size),
+      "X-Content-Type-Options": "nosniff",
+    });
+    stream.pipe(res);
+  });
+}
+
+function streamCompressedFile(
+  res: ServerResponse,
+  filePath: string,
+  encoding: "br" | "gzip",
+  headers: Record<string, string>
+): void {
+  const stream = createReadStream(filePath);
+  const compressor =
+    encoding === "br"
+      ? createBrotliCompress({
+          params: { [zlibConstants.BROTLI_PARAM_QUALITY]: 4 },
+        })
+      : createGzip({ level: 5 });
+  const abort = () => {
+    stream.destroy();
+    compressor.destroy();
+  };
+  res.on("close", () => {
+    if (!res.writableEnded) abort();
+  });
+  res.on("error", abort);
+  stream.on("error", () => {
+    compressor.destroy();
+    if (!res.headersSent && !res.destroyed) {
+      apiError(res, "could not read file", 500);
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
+  compressor.on("error", () => {
+    stream.destroy();
+    if (!res.headersSent && !res.destroyed) {
+      apiError(res, "could not compress file", 500);
+    } else if (!res.destroyed) {
+      res.destroy();
+    }
+  });
+  stream.once("open", () => {
+    if (res.destroyed) {
+      abort();
+      return;
+    }
+    res.writeHead(200, {
+      ...headers,
+      "Content-Encoding": encoding,
+      Vary: "Accept-Encoding",
+      "X-Content-Type-Options": "nosniff",
+    });
+    stream.pipe(compressor).pipe(res);
+  });
 }
 
 function safeHeaderToken(value: string, fallback: string): string {
@@ -1540,43 +1798,73 @@ function safeHeaderToken(value: string, fallback: string): string {
   return cleaned || fallback;
 }
 
-function apiError(res: ServerResponse, message: string, status = 400): void {
-  sendJson(res, { error: message }, status);
+function apiError(
+  res: ServerResponse,
+  message: string,
+  status = 400,
+  extraHeaders?: Record<string, string>
+): void {
+  sendJson(res, { error: message }, status, extraHeaders);
 }
 
-function sendLogDump(res: ServerResponse): void {
+async function sendLogDump(
+  req: IncomingMessage,
+  res: ServerResponse
+): Promise<void> {
   const jobs = listJobs();
   const activeJobs = jobs.filter((job) =>
     ["queued", "resolving", "running", "stopping"].includes(
       String(job.status)
     )
   ).length;
-  const body = Buffer.from(
+  const contentType = "text/plain; charset=utf-8";
+  const raw = Buffer.from(
     buildLogDump({
       version: VERSION,
       tokenSource: tokenSource(),
-      tokenStorage: tokenStorage(),
+      tokenStorage: await initTokenStorage(),
       activeJobs,
       totalJobs: jobs.length,
     }),
     "utf8"
   );
+  const { body, encoding } = await compressBufferAsync(raw, req, contentType);
   const stamp = new Date().toISOString().replace(/[:.]/g, "-");
-  res.writeHead(200, {
-    "Content-Type": "text/plain; charset=utf-8",
+  const headers: Record<string, string> = {
+    "Content-Type": contentType,
     "Content-Disposition": `attachment; filename="discord-messages-exporter_${stamp}.log"`,
     "Content-Length": String(body.length),
     "Cache-Control": "no-store",
     "X-Content-Type-Options": "nosniff",
-  });
+  };
+  if (encoding) {
+    headers["Content-Encoding"] = encoding;
+    headers.Vary = "Accept-Encoding";
+  }
+  res.writeHead(200, headers);
   res.end(body);
 }
 
-async function serveStatic(res: ServerResponse, pathname: string): Promise<void> {
+let cachedDistRoot: string | null = null;
+
+async function resolveDistRoot(): Promise<string> {
+  if (cachedDistRoot) return cachedDistRoot;
+  const resolved = await realpath(DIST_DIR);
+  if (!(await stat(resolved)).isDirectory()) {
+    throw new Error("not a directory");
+  }
+  cachedDistRoot = resolved;
+  return resolved;
+}
+
+async function serveStatic(
+  req: IncomingMessage,
+  res: ServerResponse,
+  pathname: string
+): Promise<void> {
   let root: string;
   try {
-    root = await realpath(DIST_DIR);
-    if (!(await stat(root)).isDirectory()) throw new Error("not a directory");
+    root = await resolveDistRoot();
   } catch {
     const body = Buffer.from(
       "The web UI is not built yet. Run `npm run build` in web/ first.",
@@ -1640,16 +1928,47 @@ async function serveStatic(res: ServerResponse, pathname: string): Promise<void>
     apiError(res, "forbidden", 403);
     return;
   }
-  const contentType =
-    CONTENT_TYPES[extname(realTarget).toLowerCase()] ??
-    "application/octet-stream";
-  streamFile(res, realTarget, targetInfo.size, {
-    "Content-Type": contentType,
-    "Cache-Control": realTarget.endsWith("index.html")
+  const ext = extname(realTarget).toLowerCase();
+  const contentType = CONTENT_TYPES[ext] ?? "application/octet-stream";
+  const etag = weakEtag(targetInfo.size, targetInfo.mtimeMs);
+  const assetsRoot = join(root, "assets");
+  const cacheControl =
+    basename(realTarget) === "index.html"
       ? "no-cache"
-      : "public, max-age=31536000, immutable",
+      : realTarget.startsWith(assetsRoot + sep)
+        ? "public, max-age=31536000, immutable"
+        : "public, max-age=3600";
+  if (matchesIfNoneMatch(req, etag)) {
+    const notModifiedHeaders: Record<string, string> = {
+      ETag: etag,
+      "Cache-Control": cacheControl,
+      "Referrer-Policy": "no-referrer",
+    };
+    if (COMPRESSIBLE_STATIC_EXTS.has(ext)) {
+      notModifiedHeaders.Vary = "Accept-Encoding";
+    }
+    res.writeHead(304, notModifiedHeaders);
+    res.end();
+    return;
+  }
+  const headers: Record<string, string> = {
+    "Content-Type": contentType,
+    ETag: etag,
+    "Cache-Control": cacheControl,
     "Referrer-Policy": "no-referrer",
-  });
+  };
+  const encoding =
+    COMPRESSIBLE_STATIC_EXTS.has(ext) && targetInfo.size >= COMPRESS_MIN_BYTES
+      ? chooseEncoding(req, contentType)
+      : null;
+  if (encoding) {
+    streamCompressedFile(res, realTarget, encoding, headers);
+    return;
+  }
+  if (COMPRESSIBLE_STATIC_EXTS.has(ext)) {
+    headers.Vary = "Accept-Encoding";
+  }
+  streamFile(res, realTarget, targetInfo.size, headers);
 }
 
 async function downloadJob(res: ServerResponse, job: Job): Promise<void> {
@@ -2144,6 +2463,21 @@ async function handleImport(
   req: IncomingMessage,
   res: ServerResponse
 ): Promise<void> {
+  const declared = Number.parseInt(
+    text(req.headers["content-length"]),
+    10
+  );
+  if (Number.isFinite(declared) && declared > MAX_EXPORT_BYTES) {
+    apiError(
+      res,
+      `the export is larger than ${Math.round(
+        MAX_EXPORT_BYTES / (1024 * 1024)
+      )} MiB`,
+      413,
+      { Connection: "close" }
+    );
+    return;
+  }
   const rawName = req.headers["x-filename"];
   let originalName =
     typeof rawName === "string" && rawName ? rawName : "export.json";
@@ -2155,35 +2489,83 @@ async function handleImport(
   const target = await prepareImport(originalName);
   const stream = createWriteStream(target.partPath, { flags: "wx" });
   let streamError: Error | null = null;
-  stream.on("error", (err) => {
-    streamError = err;
+  const streamDone = finished(stream).catch((err) => {
+    streamError = err instanceof Error ? err : new Error(String(err));
   });
   let size = 0;
   let tooLarge = false;
   try {
-    for await (const chunk of req) {
-      if (streamError) throw streamError;
-      const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-      size += buffer.length;
-      if (size > MAX_EXPORT_BYTES) {
-        tooLarge = true;
-        break;
+    if (!req.readableEnded) {
+      await new Promise<void>((resolveRead, rejectRead) => {
+        let settled = false;
+        const done = (err?: Error) => {
+          if (settled) return;
+          settled = true;
+          req.off("data", onData);
+          req.off("end", onEnd);
+          req.off("error", onError);
+          req.off("aborted", onAborted);
+          if (err) rejectRead(err);
+          else resolveRead();
+        };
+        const onData = (chunk: Buffer | string) => {
+          if (streamError) {
+            req.pause();
+            done(streamError);
+            return;
+          }
+          const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+          size += buffer.length;
+          if (size > MAX_EXPORT_BYTES) {
+            tooLarge = true;
+            req.pause();
+            done();
+            return;
+          }
+          if (!stream.write(buffer)) {
+            req.pause();
+            void Promise.race([
+              once(stream, "drain").catch(() => undefined),
+              streamDone,
+            ]).then(() => {
+              if (settled) return;
+              if (streamError) {
+                done(streamError);
+              } else {
+                req.resume();
+              }
+            });
+          }
+        };
+        const onEnd = () => done();
+        const onError = (err: Error) => done(err);
+        const onAborted = () => done(new Error("upload aborted"));
+        req.on("data", onData);
+        req.on("end", onEnd);
+        req.on("error", onError);
+        req.on("aborted", onAborted);
+      });
+    }
+    if (tooLarge) {
+      stream.destroy();
+      await streamDone;
+      await discardImport(target);
+      if (!res.headersSent && !res.destroyed) {
+        apiError(
+          res,
+          `the export is larger than ${Math.round(
+            MAX_EXPORT_BYTES / (1024 * 1024)
+          )} MiB`,
+          413,
+          { Connection: "close" }
+        );
       }
-      if (!stream.write(buffer)) {
-        await once(stream, "drain");
-      }
+      return;
     }
     if (streamError) throw streamError;
     stream.end();
-    await once(stream, "finish");
-    if (tooLarge) {
-      req.destroy();
-      throw new Error(
-        `the export is larger than ${Math.round(
-          MAX_EXPORT_BYTES / (1024 * 1024)
-        )} MiB`
-      );
-    }
+    await streamDone;
+    if (streamError) throw streamError;
     if (!size) throw new Error("the uploaded file is empty");
     if (!(await looksLikeJsonObject(target.partPath))) {
       throw new Error("the uploaded file is not a JSON object");
@@ -2195,26 +2577,30 @@ async function handleImport(
     sendJson(res, { export: getExport(summary.id) }, 202);
   } catch (err) {
     stream.destroy();
+    await streamDone;
     await discardImport(target);
-    apiError(
-      res,
-      err instanceof Error ? err.message : String(err),
-      tooLarge ? 413 : 400
-    );
+    if (!res.headersSent && !res.destroyed) {
+      apiError(
+        res,
+        err instanceof Error ? err.message : String(err),
+        tooLarge ? 413 : 400,
+        tooLarge ? { Connection: "close" } : undefined
+      );
+    }
   }
 }
 
-function tokenStatusPayload(): Json {
+async function tokenStatusPayload(): Promise<Json> {
   return {
     configured: Boolean(serverToken()),
     source: tokenSource(),
     is_bot: serverTokenIsBot(),
-    storage: tokenStorage(),
+    storage: await initTokenStorage(),
   };
 }
 
-function handleTokenStatus(res: ServerResponse): void {
-  sendJson(res, tokenStatusPayload());
+async function handleTokenStatus(res: ServerResponse): Promise<void> {
+  sendJson(res, await tokenStatusPayload());
 }
 
 async function handleSetToken(
@@ -2261,7 +2647,7 @@ async function handleSetToken(
     : false;
   storedToken = { token, isBot };
   sendJson(res, {
-    ...tokenStatusPayload(),
+    ...(await tokenStatusPayload()),
     remembered,
     user: {
       id: text(user.id),
@@ -2284,7 +2670,238 @@ async function handleClearToken(res: ServerResponse): Promise<void> {
   }
   storedToken = null;
   await clearStoredToken();
-  sendJson(res, tokenStatusPayload());
+  sendJson(res, await tokenStatusPayload());
+}
+
+interface CachedAttachmentDir {
+  realRoot: string;
+  manifestMtimeMs: number | null;
+  manifest: Awaited<ReturnType<typeof readAttachmentManifest>>;
+}
+
+const ATTACHMENT_CACHE_MAX = 32;
+const ATTACHMENT_DIR_CACHE = new Map<string, CachedAttachmentDir>();
+
+async function getAttachmentDirInfo(
+  attachmentsDir: string
+): Promise<CachedAttachmentDir | null> {
+  const cached = ATTACHMENT_DIR_CACHE.get(attachmentsDir);
+  let realRoot: string;
+  if (cached) {
+    realRoot = cached.realRoot;
+  } else {
+    try {
+      realRoot = await realpath(attachmentsDir);
+    } catch {
+      return null;
+    }
+  }
+  const manifestPath = join(realRoot, "manifest.json");
+  let manifestMtimeMs: number | null = null;
+  try {
+    manifestMtimeMs = (await stat(manifestPath)).mtimeMs;
+  } catch {
+    manifestMtimeMs = null;
+  }
+  if (cached && cached.manifestMtimeMs === manifestMtimeMs) {
+    ATTACHMENT_DIR_CACHE.delete(attachmentsDir);
+    ATTACHMENT_DIR_CACHE.set(attachmentsDir, cached);
+    return cached;
+  }
+  const manifest =
+    manifestMtimeMs !== null
+      ? await readAttachmentManifest(realRoot)
+      : null;
+  const entry: CachedAttachmentDir = {
+    realRoot,
+    manifestMtimeMs,
+    manifest,
+  };
+  if (ATTACHMENT_DIR_CACHE.size >= ATTACHMENT_CACHE_MAX) {
+    const oldest = ATTACHMENT_DIR_CACHE.keys().next().value;
+    if (oldest !== undefined) ATTACHMENT_DIR_CACHE.delete(oldest);
+  }
+  ATTACHMENT_DIR_CACHE.set(attachmentsDir, entry);
+  return entry;
+}
+
+const CHANNEL_RESOLVE_ATTEMPTED = new Set<string>();
+const CHANNEL_RESOLVE_IN_FLIGHT = new Map<string, Promise<void>>();
+
+async function maybeResolveChannelNames(
+  id: string,
+  summary: ReturnType<typeof getExport>
+): Promise<void> {
+  if (!summary || summary.status !== "ready") return;
+  const inFlight = CHANNEL_RESOLVE_IN_FLIGHT.get(id);
+  if (inFlight) {
+    await inFlight;
+    return;
+  }
+  if (CHANNEL_RESOLVE_ATTEMPTED.has(id)) return;
+  const token = serverToken();
+  if (!token) return;
+  const missing = getUnresolvedChannelIds(id);
+  if (!missing.length) {
+    CHANNEL_RESOLVE_ATTEMPTED.add(id);
+    return;
+  }
+  CHANNEL_RESOLVE_ATTEMPTED.add(id);
+  const task = (async () => {
+    try {
+      const client = createClient(token, { isBot: serverTokenIsBot() });
+      const resolved = new Map<string, string>();
+      const guildId =
+        typeof summary.metadata?.guild === "object" && summary.metadata.guild
+          ? String((summary.metadata.guild as { id?: unknown }).id ?? "")
+          : "";
+      if (guildId) {
+        const guildChannels = await client
+          .guildChannels(guildId)
+          .catch(() => []);
+        for (const ch of guildChannels) {
+          if (ch.id && ch.name) resolved.set(String(ch.id), ch.name);
+        }
+      }
+      for (const cid of missing.filter((c) => !resolved.has(c)).slice(0, 25)) {
+        const ch = await client.channel(cid).catch(() => null);
+        if (ch?.name) resolved.set(cid, ch.name);
+      }
+      if (resolved.size) {
+        applyChannelNames(id, resolved);
+      }
+    } catch {
+      // Non-fatal: keep raw IDs if Discord API is unreachable.
+    } finally {
+      CHANNEL_RESOLVE_IN_FLIGHT.delete(id);
+    }
+  })();
+  CHANNEL_RESOLVE_IN_FLIGHT.set(id, task);
+  await task;
+}
+
+function safeSharedAvatar(url: string | null): string | null {
+  if (!url) return null;
+  return url.startsWith("https://cdn.discordapp.com/") ? url : null;
+}
+
+function sanitizeAvatarsDeep(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeAvatarsDeep(item));
+  }
+  if (value && typeof value === "object") {
+    const record = value as Record<string, unknown>;
+    const copy: Record<string, unknown> = {};
+    for (const [key, val] of Object.entries(record)) {
+      if (key === "avatar_url") {
+        copy[key] = typeof val === "string" ? safeSharedAvatar(val) : null;
+      } else {
+        copy[key] = sanitizeAvatarsDeep(val);
+      }
+    }
+    return copy;
+  }
+  return value;
+}
+
+function sanitizeCheckpointForShare(
+  data: CheckpointData,
+  options: { redactHighlights?: boolean; redactWordsAndDomains?: boolean }
+): CheckpointData {
+  const cloned: CheckpointData = {
+    ...data,
+    stats: { ...data.stats },
+  };
+  if (cloned.focus_author) {
+    cloned.focus_author = {
+      ...cloned.focus_author,
+      avatar_url: safeSharedAvatar(cloned.focus_author.avatar_url),
+    };
+  }
+  cloned.top_authors_rich = cloned.top_authors_rich.map((a) => ({
+    ...a,
+    avatar_url: safeSharedAvatar(a.avatar_url),
+  }));
+  if (cloned.top_sidekick) {
+    cloned.top_sidekick = {
+      ...cloned.top_sidekick,
+      primary: {
+        ...cloned.top_sidekick.primary,
+        avatar_url: safeSharedAvatar(cloned.top_sidekick.primary.avatar_url),
+      },
+      partner: {
+        ...cloned.top_sidekick.partner,
+        avatar_url: safeSharedAvatar(cloned.top_sidekick.partner.avatar_url),
+      },
+    };
+  }
+  if (cloned.relation_graph) {
+    cloned.relation_graph = {
+      ...cloned.relation_graph,
+      nodes: cloned.relation_graph.nodes.map((n) => ({
+        ...n,
+        avatar_url: safeSharedAvatar(n.avatar_url),
+      })),
+    };
+  }
+  const ext = data as unknown as Record<string, unknown>;
+  const out = cloned as unknown as Record<string, unknown>;
+  if (ext.superlatives !== undefined) {
+    out.superlatives = sanitizeAvatarsDeep(ext.superlatives);
+  }
+  if (ext.dynamics !== undefined) {
+    out.dynamics = sanitizeAvatarsDeep(ext.dynamics);
+  }
+  if (ext.social_extras !== undefined) {
+    out.social_extras = sanitizeAvatarsDeep(ext.social_extras);
+  }
+  if (options.redactHighlights) {
+    cloned.highlights = { longest: null, first: null, last: null };
+    cloned.stats.longest_message = null;
+    cloned.stats.first_message = null;
+    cloned.stats.last_message = null;
+    if (ext.content_gems && typeof ext.content_gems === "object") {
+      const gems = ext.content_gems as Record<string, unknown>;
+      out.content_gems = {
+        ...gems,
+        most_reacted: Array.isArray(gems.most_reacted) ? [] : null,
+      };
+    }
+    if (ext.extras && typeof ext.extras === "object") {
+      const extras = ext.extras as Record<string, unknown>;
+      out.extras = {
+        ...extras,
+        milestones: Array.isArray(extras.milestones) ? [] : null,
+      };
+    }
+  }
+  if (options.redactWordsAndDomains) {
+    cloned.stats.top_words = [];
+    cloned.stats.top_domains = [];
+    const gemsSource = out.content_gems ?? ext.content_gems;
+    if (gemsSource && typeof gemsSource === "object") {
+      out.content_gems = {
+        ...(gemsSource as Record<string, unknown>),
+        distinctive_words: [],
+      };
+    }
+  }
+  return cloned;
+}
+
+const SCRIPT_JSON_ESCAPE: Record<string, string> = {
+  "<": "\\u003c",
+  ">": "\\u003e",
+  "&": "\\u0026",
+  "\u2028": "\\u2028",
+  "\u2029": "\\u2029",
+};
+
+function escapeJsonForScript(value: unknown): string {
+  return JSON.stringify(value).replace(
+    /[<>&\u2028\u2029]/g,
+    (ch) => SCRIPT_JSON_ESCAPE[ch]
+  );
 }
 
 async function handleExports(
@@ -2419,11 +3036,16 @@ async function handleExports(
       return true;
     }
     const attachmentsDir = join(directory, "attachments");
-    const manifest = await readAttachmentManifest(attachmentsDir);
+    const dirInfo = await getAttachmentDirInfo(attachmentsDir);
+    if (!dirInfo) {
+      apiError(res, "attachment not downloaded", 404);
+      return true;
+    }
+    const { realRoot: root, manifest } = dirInfo;
     let file = manifest?.files[attachmentId]?.file ?? null;
     if (!file || file !== basename(file) || file.includes("\0")) {
       try {
-        const names = await readdir(attachmentsDir);
+        const names = await readdir(root);
         file =
           names.find(
             (name) =>
@@ -2437,11 +3059,9 @@ async function handleExports(
       apiError(res, "attachment not downloaded", 404);
       return true;
     }
-    let root: string;
     let target: string;
     let info;
     try {
-      root = await realpath(attachmentsDir);
       target = await realpath(resolve(root, file));
       if (target !== root && !target.startsWith(root + sep)) {
         apiError(res, "forbidden", 403);
@@ -2454,6 +3074,16 @@ async function handleExports(
       }
     } catch {
       apiError(res, "attachment not downloaded", 404);
+      return true;
+    }
+    const etag = weakEtag(info.size, info.mtimeMs);
+    if (matchesIfNoneMatch(req, etag)) {
+      res.writeHead(304, {
+        ETag: etag,
+        "Content-Security-Policy": "default-src 'none'; sandbox",
+        "Cache-Control": "private, max-age=31536000, immutable",
+      });
+      res.end();
       return true;
     }
     const rawContentType =
@@ -2473,6 +3103,7 @@ async function handleExports(
       "Content-Disposition": `${
         isSafeInlineImage ? "inline" : "attachment"
       }; filename="${safeFilename}"`,
+      ETag: etag,
       "Content-Security-Policy": "default-src 'none'; sandbox",
       "Cache-Control": "private, max-age=31536000, immutable",
     });
@@ -2539,47 +3170,6 @@ async function handleExports(
     return true;
   }
 
-const CHANNEL_RESOLVE_ATTEMPTED = new Set<string>();
-
-async function maybeResolveChannelNames(
-  id: string,
-  summary: ReturnType<typeof getExport>
-): Promise<void> {
-  if (!summary || summary.status !== "ready") return;
-  if (CHANNEL_RESOLVE_ATTEMPTED.has(id)) return;
-  const token = serverToken();
-  if (!token) return;
-  const missing = getUnresolvedChannelIds(id);
-  if (!missing.length) {
-    CHANNEL_RESOLVE_ATTEMPTED.add(id);
-    return;
-  }
-  CHANNEL_RESOLVE_ATTEMPTED.add(id);
-  try {
-    const client = new DiscordClient(token, { isBot: serverTokenIsBot() });
-    const resolved = new Map<string, string>();
-    const guildId =
-      typeof summary.metadata?.guild === "object" && summary.metadata.guild
-        ? String((summary.metadata.guild as { id?: unknown }).id ?? "")
-        : "";
-    if (guildId) {
-      const guildChannels = await client.guildChannels(guildId).catch(() => []);
-      for (const ch of guildChannels) {
-        if (ch.id && ch.name) resolved.set(String(ch.id), ch.name);
-      }
-    }
-    for (const cid of missing.filter((c) => !resolved.has(c)).slice(0, 25)) {
-      const ch = await client.channel(cid).catch(() => null);
-      if (ch?.name) resolved.set(cid, ch.name);
-    }
-    if (resolved.size) {
-      applyChannelNames(id, resolved);
-    }
-  } catch {
-    // Non-fatal: keep raw IDs if Discord API is unreachable.
-  }
-}
-
   if (parts.length === 4 && parts[3] === "stats") {
     await maybeResolveChannelNames(id, current);
     const stats = queryStats(id, filters);
@@ -2591,70 +3181,6 @@ async function maybeResolveChannelNames(
     return true;
   }
 
-function safeSharedAvatar(url: string | null): string | null {
-  if (!url) return null;
-  return url.startsWith("https://cdn.discordapp.com/") ? url : null;
-}
-
-function sanitizeCheckpointForShare(
-  data: CheckpointData,
-  options: { redactHighlights?: boolean; redactWordsAndDomains?: boolean }
-): CheckpointData {
-  const cloned = structuredClone(data);
-  if (cloned.focus_author) {
-    cloned.focus_author = {
-      ...cloned.focus_author,
-      avatar_url: safeSharedAvatar(cloned.focus_author.avatar_url),
-    };
-  }
-  cloned.top_authors_rich = cloned.top_authors_rich.map((a) => ({
-    ...a,
-    avatar_url: safeSharedAvatar(a.avatar_url),
-  }));
-  if (cloned.top_sidekick) {
-    cloned.top_sidekick = {
-      ...cloned.top_sidekick,
-      primary: {
-        ...cloned.top_sidekick.primary,
-        avatar_url: safeSharedAvatar(cloned.top_sidekick.primary.avatar_url),
-      },
-      partner: {
-        ...cloned.top_sidekick.partner,
-        avatar_url: safeSharedAvatar(cloned.top_sidekick.partner.avatar_url),
-      },
-    };
-  }
-  if (cloned.relation_graph) {
-    cloned.relation_graph = {
-      ...cloned.relation_graph,
-      nodes: cloned.relation_graph.nodes.map((n) => ({
-        ...n,
-        avatar_url: safeSharedAvatar(n.avatar_url),
-      })),
-    };
-  }
-  if (options.redactHighlights) {
-    cloned.highlights = { longest: null, first: null, last: null };
-    cloned.stats.longest_message = null;
-    cloned.stats.first_message = null;
-    cloned.stats.last_message = null;
-  }
-  if (options.redactWordsAndDomains) {
-    cloned.stats.top_words = [];
-    cloned.stats.top_domains = [];
-  }
-  return cloned;
-}
-
-function escapeJsonForScript(value: unknown): string {
-  return JSON.stringify(value)
-    .replace(/</g, "\\u003c")
-    .replace(/>/g, "\\u003e")
-    .replace(/&/g, "\\u0026")
-    .replace(/\u2028/g, "\\u2028")
-    .replace(/\u2029/g, "\\u2029");
-}
-
   if (
     req.method === "POST" &&
     parts.length === 5 &&
@@ -2665,12 +3191,7 @@ function escapeJsonForScript(value: unknown): string {
       apiError(res, "cross-origin write rejected", 403);
       return true;
     }
-    let body: Record<string, unknown> = {};
-    try {
-      body = (await readJson(req)) as Record<string, unknown>;
-    } catch {
-      body = {};
-    }
+    const body = (await readJson(req)) as Record<string, unknown>;
     const includeAllYears = body.includeAllYears !== false;
     const topAuthorsLimit = asInt(body.topAuthorsLimit, 12, 0, 25);
     const redactHighlights = Boolean(body.redactHighlights);
@@ -2705,13 +3226,17 @@ function escapeJsonForScript(value: unknown): string {
 
     const views: Record<string, CheckpointData> = {};
     for (const yr of yearsToBuild) {
-      const whole = queryCheckpoint(id, { year: yr ?? undefined });
+      const whole =
+        yr === base.year
+          ? base
+          : queryCheckpoint(id, { year: yr ?? undefined });
       if (whole) {
         views[`${yr ?? "all"}:*`] = sanitizeCheckpointForShare(
           whole,
           sanitizeOpts
         );
       }
+      await new Promise<void>((r) => setImmediate(r));
       for (const a of authors) {
         const focused = queryCheckpoint(id, {
           year: yr ?? undefined,
@@ -2723,6 +3248,7 @@ function escapeJsonForScript(value: unknown): string {
             sanitizeOpts
           );
         }
+        await new Promise<void>((r) => setImmediate(r));
       }
     }
 
@@ -2760,12 +3286,24 @@ function escapeJsonForScript(value: unknown): string {
       .replace(/^-|-$/g, "")
       .slice(0, 40);
 
-    res.writeHead(200, {
-      "Content-Type": "text/html; charset=utf-8",
+    const contentType = "text/html; charset=utf-8";
+    const { body: outBody, encoding } = await compressBufferAsync(
+      Buffer.from(html, "utf8"),
+      req,
+      contentType
+    );
+    const headers: Record<string, string> = {
+      "Content-Type": contentType,
       "Content-Disposition": `attachment; filename="checkpoint-${slug || "archive"}.html"`,
+      "Content-Length": String(outBody.length),
       "Cache-Control": "no-store",
-    });
-    res.end(html);
+    };
+    if (encoding) {
+      headers["Content-Encoding"] = encoding;
+      headers.Vary = "Accept-Encoding";
+    }
+    res.writeHead(200, headers);
+    res.end(outBody);
     return true;
   }
 
@@ -2799,6 +3337,7 @@ async function handle(
   res: ServerResponse,
   enforceLoopbackHost = true
 ): Promise<void> {
+  REQUEST_BY_RESPONSE.set(res, req);
   if (enforceLoopbackHost && !isLoopbackHostHeader(req.headers.host)) {
     apiError(res, "invalid host header", 403);
     return;
@@ -2851,19 +3390,27 @@ async function handle(
         apiError(res, "method not allowed", 405);
         return;
       }
-      const background = await readBackground();
+      const background = await getBackgroundInfo();
       if (!background) {
         apiError(res, "no background image", 404);
         return;
       }
-      res.writeHead(200, {
+      const etag = weakEtag(background.size, background.mtimeMs);
+      if (matchesIfNoneMatch(req, etag)) {
+        res.writeHead(304, {
+          ETag: etag,
+          "Cache-Control": "public, max-age=31536000, immutable",
+          "Content-Security-Policy": "default-src 'none'; sandbox",
+        });
+        res.end();
+        return;
+      }
+      streamFile(res, background.path, background.size, {
         "Content-Type": background.contentType,
-        "Content-Length": String(background.body.length),
+        ETag: etag,
         "Cache-Control": "public, max-age=31536000, immutable",
-        "X-Content-Type-Options": "nosniff",
         "Content-Security-Policy": "default-src 'none'; sandbox",
       });
-      res.end(background.body);
       return;
     }
     if (pathname === "/api/settings") {
@@ -2877,8 +3424,9 @@ async function handle(
           10
         );
         if (Number.isFinite(declared) && declared > MAX_SETTINGS_BODY) {
-          req.resume();
-          apiError(res, "the background image is too large", 413);
+          apiError(res, "the background image is too large", 413, {
+            Connection: "close",
+          });
           return;
         }
         const body = await readJson(req, MAX_SETTINGS_BODY);
@@ -2898,7 +3446,7 @@ async function handle(
     }
     if (pathname === "/api/token") {
       if (method === "GET") {
-        handleTokenStatus(res);
+        await handleTokenStatus(res);
         return;
       }
       if (method === "POST") {
@@ -2915,7 +3463,7 @@ async function handle(
     if (await handleExports(req, res, url)) return;
     if (method === "GET") {
       if (pathname === "/api/logs") {
-        sendLogDump(res);
+        await sendLogDump(req, res);
         return;
       }
       if (pathname === "/api/status") {
@@ -2925,7 +3473,7 @@ async function handle(
           server_token: Boolean(serverToken()),
           server_token_is_bot: serverTokenIsBot(),
           token_source: tokenSource(),
-          token_storage: tokenStorage(),
+          token_storage: await initTokenStorage(),
           jobs: listJobs(),
         });
         return;
@@ -2952,7 +3500,7 @@ async function handle(
         apiError(res, "not found", 404);
         return;
       }
-      await serveStatic(res, pathname);
+      await serveStatic(req, res, pathname);
       return;
     }
 
@@ -3014,12 +3562,23 @@ async function handle(
     res.end(JSON.stringify({ error: "method not allowed" }));
   } catch (err) {
     if (err instanceof HttpRequestError) {
-      apiError(res, err.message, err.status);
+      if (!res.headersSent && !res.destroyed) {
+        apiError(
+          res,
+          err.message,
+          err.status,
+          err.status === 413 || err.status === 408
+            ? { Connection: "close" }
+            : undefined
+        );
+      }
       return;
     }
     console.error(err);
     try {
-      apiError(res, err instanceof Error ? err.message : String(err), 500);
+      if (!res.headersSent && !res.destroyed) {
+        apiError(res, err instanceof Error ? err.message : String(err), 500);
+      }
     } catch {
       res.destroy();
     }
@@ -3048,6 +3607,9 @@ export function createApp(options: { bindHost?: string } = {}): Server {
   const server = createServer((req, res) => {
     void handle(req, res, enforceLoopbackHost);
   });
+  server.headersTimeout = 30_000;
+  server.keepAliveTimeout = 60_000;
+  server.requestTimeout = 0;
   server.on("clientError", (_err, socket) => {
     if (socket.writable) {
       socket.end("HTTP/1.1 400 Bad Request\r\n\r\n");

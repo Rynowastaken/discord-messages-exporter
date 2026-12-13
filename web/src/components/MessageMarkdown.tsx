@@ -14,6 +14,7 @@ export interface MentionUser {
   avatar_url?: string | null;
 }
 
+const EMPTY_MENTIONS: MentionUser[] = [];
 const FENCE = /^\s*```(.*)$/;
 const HEADING = /^(#{1,3})\s+(.*)$/;
 const QUOTE = /^\s*>\s?(.*)$/;
@@ -525,7 +526,7 @@ function renderBlocks(
 function MessageMarkdown({
   content,
   className = "",
-  mentions = [],
+  mentions = EMPTY_MENTIONS,
   inline = false,
 }: MessageMarkdownProps) {
   const rendered = useMemo(() => {

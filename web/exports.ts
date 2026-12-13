@@ -326,6 +326,175 @@ export interface CheckpointRelationGraph {
   total_replies: number;
 }
 
+export type CheckpointSuperlativeId =
+  | "night-owl"
+  | "early-bird"
+  | "novelist"
+  | "one-word-sniper"
+  | "question-machine"
+  | "caps-shouter"
+  | "reaction-magnet"
+  | "link-curator"
+  | "media-hoarder"
+  | "ghost-reviver"
+  | "edit-perfectionist"
+  | "sticker-goblin";
+
+export interface CheckpointSuperlative {
+  id: CheckpointSuperlativeId;
+  title: string;
+  tagline: string;
+  winner: CheckpointAuthor;
+  metric_label: string;
+  metric_value: number;
+  sample_size: number;
+}
+
+export interface CheckpointPingPongPair {
+  primary: CheckpointAuthor;
+  partner: CheckpointAuthor;
+  exchanges: number;
+  median_reply_sec: number;
+}
+
+export interface CheckpointMonologueRecord {
+  author: CheckpointAuthor;
+  channel_id: string | null;
+  channel_name: string | null;
+  streak_count: number;
+  started_at: string;
+  ended_at: string;
+}
+
+export interface CheckpointSilenceBreaker {
+  author: CheckpointAuthor;
+  revivals: number;
+  longest_gap_sec: number;
+}
+
+export interface CheckpointDynamics {
+  conversation_starters: Array<{ author: CheckpointAuthor; count: number }>;
+  conversation_closers: Array<{ author: CheckpointAuthor; count: number }>;
+  silence_breakers: CheckpointSilenceBreaker[];
+  fastest_responders: Array<{
+    author: CheckpointAuthor;
+    median_reply_sec: number;
+    replies: number;
+  }>;
+  ping_pong_pairs: CheckpointPingPongPair[];
+  longest_monologue: CheckpointMonologueRecord | null;
+  avg_burst_length: number;
+}
+
+export interface CheckpointPeakHourRecord {
+  hour_bucket: string;
+  count: number;
+  top_channel: string | null;
+}
+
+export interface CheckpointTimeRecords {
+  midnight_to_5am_count: number;
+  midnight_to_5am_share: number;
+  weekend_share: number;
+  weekday_share: number;
+  weekend_persona: "weekend-warrior" | "weekday-grinder" | "always-on";
+  peak_single_hour: CheckpointPeakHourRecord | null;
+  peak_single_day_vs_avg: number;
+  active_day_coverage: number;
+  longest_streak_range: { start: string; end: string; days: number } | null;
+}
+
+export interface CheckpointReactedMessage extends CheckpointHighlightMessage {
+  reaction_count: number;
+  top_reactions: Array<{
+    emoji: string;
+    emoji_id: string | null;
+    count: number;
+  }>;
+}
+
+export interface CheckpointDistinctiveWord {
+  word: string;
+  count: number;
+  lift: number;
+}
+
+export interface CheckpointLaughSignature {
+  style:
+    | "lol-lmao"
+    | "haha"
+    | "cjk-laugh"
+    | "emoji-laugh"
+    | "skull-dead"
+    | "stoic";
+  label: string;
+  count: number;
+  rate: number;
+}
+
+export interface CheckpointContentGems {
+  most_reacted: CheckpointReactedMessage | null;
+  distinctive_words: CheckpointDistinctiveWord[];
+  laugh_signature: CheckpointLaughSignature | null;
+  question_rate: number;
+  caps_rate: number;
+  one_word_rate: number;
+  double_text_rate: number;
+}
+
+export interface CheckpointMutualPair {
+  primary: CheckpointAuthor;
+  partner: CheckpointAuthor;
+  sent: number;
+  received: number;
+  total: number;
+  reciprocity: number;
+}
+
+export interface CheckpointChannelClique {
+  channel_id: string;
+  channel_name: string;
+  total_messages: number;
+  regulars: CheckpointAuthor[];
+  concentration: number;
+}
+
+export interface CheckpointSocialExtras {
+  inseparable_duos: CheckpointMutualPair[];
+  one_sided_crushes: CheckpointMutualPair[];
+  channel_cliques: CheckpointChannelClique[];
+}
+
+export interface CheckpointExtras {
+  chronotype: {
+    id:
+      | "dawn-patrol"
+      | "daywalker"
+      | "sunset-crew"
+      | "midnight-goblin"
+      | "vampire-shift";
+    title: string;
+    peak_window: string;
+    hourly_24: number[];
+  };
+  chat_dna: {
+    verbosity: number;
+    nocturnal: number;
+    social: number;
+    expressive: number;
+    multimedia: number;
+  };
+  cursed_hours: {
+    most_chaotic_minute_pace: number;
+    ghost_town_hour: number;
+    sleep_window: string;
+  };
+  milestones: Array<{
+    threshold: number;
+    message: CheckpointHighlightMessage;
+  }>;
+}
+
 export interface CheckpointData {
   year: number | null;
   available_years: number[];
@@ -343,6 +512,12 @@ export interface CheckpointData {
   monthly_series: CheckpointMonthlyPoint[];
   highlights: CheckpointHighlights;
   archetype: CheckpointArchetype | null;
+  superlatives?: CheckpointSuperlative[];
+  dynamics?: CheckpointDynamics;
+  time_records?: CheckpointTimeRecords;
+  content_gems?: CheckpointContentGems;
+  social_extras?: CheckpointSocialExtras;
+  extras?: CheckpointExtras;
 }
 
 const INDEX_SCHEMA = 6;
@@ -361,6 +536,8 @@ const dbPool = new Map<string, DatabaseSync>();
 const facetsCache = new Map<string, ExportFacets>();
 const statsCache = new Map<string, ExportStats>();
 const checkpointCache = new Map<string, CheckpointData>();
+const countCache = new Map<string, number>();
+const availableYearsCache = new Map<string, number[]>();
 let refreshInFlight: Promise<ExportSummary[]> | null = null;
 
 const MAX_DB_POOL = 8;
@@ -385,6 +562,8 @@ function evictExportCaches(id?: string): void {
     facetsCache.clear();
     statsCache.clear();
     checkpointCache.clear();
+    countCache.clear();
+    availableYearsCache.clear();
     return;
   }
   const record = records.get(id);
@@ -408,6 +587,12 @@ function evictExportCaches(id?: string): void {
   }
   for (const key of checkpointCache.keys()) {
     if (key.startsWith(prefix)) checkpointCache.delete(key);
+  }
+  for (const key of countCache.keys()) {
+    if (key.startsWith(prefix)) countCache.delete(key);
+  }
+  for (const key of availableYearsCache.keys()) {
+    if (key.startsWith(prefix)) availableYearsCache.delete(key);
   }
 }
 
@@ -665,8 +850,17 @@ async function considerSource(
   if (!info.isFile()) return;
 
   const previous = records.get(id);
-  const indexMeta = readIndexMeta(indexPath);
   const mtime = Math.floor(info.mtimeMs);
+  if (
+    previous?.status === "ready" &&
+    previous.size_bytes === info.size &&
+    Math.floor(Date.parse(previous.modified_at)) === mtime &&
+    existsSync(indexPath)
+  ) {
+    previous.has_attachments = existsSync(join(directory, "attachments"));
+    return;
+  }
+  const indexMeta = readIndexMeta(indexPath);
   const fresh =
     indexMeta !== null &&
     indexMeta.schema_version === INDEX_SCHEMA &&
@@ -860,6 +1054,7 @@ export async function ensureIndexed(
     return publicRecord(record);
   }
 
+  evictExportCaches(id);
   record.status = "indexing";
   record.progress = 0;
   record.indexed = 0;
@@ -881,6 +1076,7 @@ export async function ensureIndexed(
       record.progress = 1;
       record.indexed = result.count;
       record.message_count = result.count;
+      record.modified_at = new Date(info.mtimeMs).toISOString();
       record.metadata = result.metadata;
       if (record.kind === "job") {
         record.name = labelFor(result.metadata, record.name);
@@ -1314,10 +1510,19 @@ function normalizeMessage(
     hasLink: hasLink ? 1 : 0,
     hasSticker: stickers.length ? 1 : 0,
     raw: JSON.stringify(message),
-    attachments: attachments.map((attachment, attachmentIndex) => ({
-      id: sqlValue(attachment.id) || `attachment-${attachmentIndex}`,
-      type: sqlValue(attachment.content_type) || "unknown",
-    })),
+    attachments: (() => {
+      const unique = new Map<string, string>();
+      attachments.forEach((attachment, attachmentIndex) => {
+        const attId = sqlValue(attachment.id) || `attachment-${attachmentIndex}`;
+        if (!unique.has(attId)) {
+          unique.set(attId, sqlValue(attachment.content_type) || "unknown");
+        }
+      });
+      return [...unique.entries()].map(([attId, type]) => ({
+        id: attId,
+        type,
+      }));
+    })(),
     reactions: [...reactionCounts.values()],
     links,
     words: wordsIn(content),
@@ -1386,29 +1591,21 @@ export async function buildIndex(
         attachment_id TEXT NOT NULL,
         content_type TEXT NOT NULL
       );
-      CREATE UNIQUE INDEX attachments_unique
-        ON attachments(message_id, attachment_id);
       CREATE TABLE reactions (
         message_id TEXT NOT NULL,
         emoji TEXT NOT NULL,
         emoji_id TEXT,
         count INTEGER NOT NULL DEFAULT 0
       );
-      CREATE UNIQUE INDEX reactions_unique
-        ON reactions(message_id, emoji);
       CREATE TABLE links (
         message_id TEXT NOT NULL,
         domain TEXT NOT NULL
       );
-      CREATE UNIQUE INDEX links_unique
-        ON links(message_id, domain);
       CREATE TABLE words (
         message_id TEXT NOT NULL,
         word TEXT NOT NULL,
         count INTEGER NOT NULL DEFAULT 0
       );
-      CREATE UNIQUE INDEX words_unique
-        ON words(message_id, word);
       CREATE VIRTUAL TABLE messages_fts USING fts5(
         content,
         content='messages',
@@ -1425,17 +1622,23 @@ export async function buildIndex(
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `);
     const insertAttachment = db.prepare(
-      "INSERT OR IGNORE INTO attachments (message_id, attachment_id, content_type) VALUES (?, ?, ?)"
+      "INSERT INTO attachments (message_id, attachment_id, content_type) VALUES (?, ?, ?)"
     );
     const insertReaction = db.prepare(
-      "INSERT OR IGNORE INTO reactions (message_id, emoji, emoji_id, count) VALUES (?, ?, ?, ?)"
+      "INSERT INTO reactions (message_id, emoji, emoji_id, count) VALUES (?, ?, ?, ?)"
     );
     const insertLink = db.prepare(
-      "INSERT OR IGNORE INTO links (message_id, domain) VALUES (?, ?)"
+      "INSERT INTO links (message_id, domain) VALUES (?, ?)"
     );
     const insertWord = db.prepare(
-      "INSERT OR IGNORE INTO words (message_id, word, count) VALUES (?, ?, ?)"
+      "INSERT INTO words (message_id, word, count) VALUES (?, ?, ?)"
     );
+    const seenMessageIds = new Set<string>();
+    let processed = 0;
+    let deleteAttachments: ReturnType<DatabaseSync["prepare"]> | null = null;
+    let deleteReactions: ReturnType<DatabaseSync["prepare"]> | null = null;
+    let deleteLinks: ReturnType<DatabaseSync["prepare"]> | null = null;
+    let deleteWords: ReturnType<DatabaseSync["prepare"]> | null = null;
     db.exec("BEGIN");
     await scanExportFile(sourcePath, {
       onMetadata: (value) => {
@@ -1460,6 +1663,27 @@ export async function buildIndex(
           metadata,
           channelNames
         );
+        if (seenMessageIds.has(normalized.id)) {
+          deleteAttachments ??= db.prepare(
+            "DELETE FROM attachments WHERE message_id = ?"
+          );
+          deleteReactions ??= db.prepare(
+            "DELETE FROM reactions WHERE message_id = ?"
+          );
+          deleteLinks ??= db.prepare(
+            "DELETE FROM links WHERE message_id = ?"
+          );
+          deleteWords ??= db.prepare(
+            "DELETE FROM words WHERE message_id = ?"
+          );
+          deleteAttachments.run(normalized.id);
+          deleteReactions.run(normalized.id);
+          deleteLinks.run(normalized.id);
+          deleteWords.run(normalized.id);
+        } else {
+          seenMessageIds.add(normalized.id);
+          count += 1;
+        }
         insertMessage.run(
           normalized.id,
           normalized.timestamp,
@@ -1505,8 +1729,8 @@ export async function buildIndex(
         for (const word of normalized.words) {
           insertWord.run(normalized.id, word.word, word.count);
         }
-        count += 1;
-        if (count % 2000 === 0) {
+        processed += 1;
+        if (processed % 20000 === 0) {
           db.exec("COMMIT");
           db.exec("BEGIN");
         }
@@ -1516,17 +1740,33 @@ export async function buildIndex(
     db.exec("COMMIT");
     committed = true;
     db.exec(`
+      CREATE UNIQUE INDEX attachments_unique ON attachments(message_id, attachment_id);
+      CREATE UNIQUE INDEX reactions_unique ON reactions(message_id, emoji);
+      CREATE UNIQUE INDEX links_unique ON links(message_id, domain);
+      CREATE UNIQUE INDEX words_unique ON words(message_id, word);
       CREATE INDEX messages_time ON messages(timestamp, id);
       CREATE INDEX messages_author ON messages(author_id);
       CREATE INDEX messages_channel ON messages(channel_id);
       CREATE INDEX words_word ON words(word);
     `);
     if (channelNames.size) {
-      const updateChannel = db.prepare(
-        "UPDATE messages SET channel_name = ? WHERE channel_id = ?"
-      );
-      for (const [channelId, channelName] of channelNames) {
-        updateChannel.run(channelName || channelId, channelId);
+      db.exec("BEGIN");
+      try {
+        const updateChannel = db.prepare(
+          "UPDATE messages SET channel_name = ? WHERE channel_id = ? AND channel_name <> ?"
+        );
+        for (const [channelId, channelName] of channelNames) {
+          const resolvedName = channelName || channelId;
+          updateChannel.run(resolvedName, channelId, resolvedName);
+        }
+        db.exec("COMMIT");
+      } catch (err) {
+        try {
+          db.exec("ROLLBACK");
+        } catch {
+          // No active transaction.
+        }
+        throw err;
       }
     }
     db.exec("INSERT INTO messages_fts(messages_fts) VALUES('rebuild')");
@@ -1562,6 +1802,7 @@ export async function buildIndex(
       String(Math.floor(sourceInfo.mtimeMs))
     );
     setMeta.run("indexed_at", nowIso());
+    db.exec("ANALYZE;");
     db.close();
     const cachedDb = dbPool.get(indexPath);
     if (cachedDb) {
@@ -1608,7 +1849,7 @@ function openIndex(indexPath: string): DatabaseSync {
     return existing;
   }
   const db = new DatabaseSync(indexPath, { readOnly: true });
-  db.exec("PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;");
+  db.exec("PRAGMA cache_size = -64000; PRAGMA temp_store = MEMORY; PRAGMA mmap_size = 268435456;");
   dbPool.set(indexPath, db);
   if (dbPool.size > MAX_DB_POOL) {
     const oldestKey = dbPool.keys().next().value;
@@ -1651,6 +1892,7 @@ function ftsQuery(value: string): { mode: "fts" | "like"; value: string } | null
   return {
     mode: "fts",
     value: terms
+      .slice(0, 32)
       .map((term) => `"${term.replace(/"/g, '""')}"*`)
       .join(" AND "),
   };
@@ -1759,14 +2001,7 @@ function embedText(value: unknown, max = 400): string | null {
     : null;
 }
 
-function parseEmbedSummary(value: unknown): MessageEmbedSummary[] {
-  if (typeof value !== "string" || !value) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    return [];
-  }
+function parseEmbedArray(parsed: unknown): MessageEmbedSummary[] {
   if (!Array.isArray(parsed)) return [];
   const embeds: MessageEmbedSummary[] = [];
   for (const entry of parsed.slice(0, 3)) {
@@ -1816,14 +2051,7 @@ function parseEmbedSummary(value: unknown): MessageEmbedSummary[] {
   return embeds;
 }
 
-function parseMentions(value: unknown): MessageMentionSummary[] {
-  if (typeof value !== "string" || !value) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    return [];
-  }
+function parseMentionArray(parsed: unknown): MessageMentionSummary[] {
   if (!Array.isArray(parsed)) return [];
   const mentions: MessageMentionSummary[] = [];
   for (const entry of parsed.slice(0, 50)) {
@@ -1845,14 +2073,7 @@ function parseMentions(value: unknown): MessageMentionSummary[] {
   return mentions;
 }
 
-function parseStickers(value: unknown): MessageStickerSummary[] {
-  if (typeof value !== "string" || !value) return [];
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(value);
-  } catch {
-    return [];
-  }
+function parseStickerArray(parsed: unknown): MessageStickerSummary[] {
   if (!Array.isArray(parsed)) return [];
   const stickers: MessageStickerSummary[] = [];
   for (const entry of parsed.slice(0, 10)) {
@@ -1872,73 +2093,182 @@ function parseStickers(value: unknown): MessageStickerSummary[] {
   return stickers;
 }
 
+function parseRawSummaryFields(raw: unknown): {
+  author_avatar_url: string | null;
+  embeds: MessageEmbedSummary[];
+  stickers: MessageStickerSummary[];
+  mentions: MessageMentionSummary[];
+} {
+  if (typeof raw !== "string" || !raw) {
+    return { author_avatar_url: null, embeds: [], stickers: [], mentions: [] };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return { author_avatar_url: null, embeds: [], stickers: [], mentions: [] };
+  }
+  if (!parsed || typeof parsed !== "object") {
+    return { author_avatar_url: null, embeds: [], stickers: [], mentions: [] };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const author =
+    obj.author && typeof obj.author === "object"
+      ? (obj.author as Record<string, unknown>)
+      : null;
+  return {
+    author_avatar_url: httpUrl(author?.avatar_url),
+    embeds: parseEmbedArray(obj.embeds),
+    stickers: parseStickerArray(obj.sticker_items),
+    mentions: parseMentionArray(obj.mentions),
+  };
+}
+
+function canonicalFilterKey(filters: ExportFilters): string {
+  return JSON.stringify({
+    q: filters.q?.trim() || "",
+    author: filters.author || "",
+    channel: filters.channel || "",
+    from: filters.from || "",
+    to: filters.to || "",
+    weekday: filters.weekday ?? null,
+    hour: filters.hour ?? null,
+    content: filters.content || "",
+  });
+}
+
 export function queryMessages(
   id: string,
   filters: ExportFilters,
   offset: number,
   limit: number,
   order: "asc" | "desc"
-): MessagePage | null {  const record = records.get(id);
+): MessagePage | null {
+  const record = records.get(id);
   if (!record || record.status !== "ready") return null;
   const db = openIndex(record.indexPath);
   const filter = buildFilter(filters);
-    const totalRow = db
-      .prepare(
-        `SELECT COUNT(*) AS total FROM ${filter.from}${filter.where}`
-      )
-      .get(...filter.params) as { total?: number } | undefined;
-    const total = asNumber(totalRow?.total);
-    const direction = order === "asc" ? "ASC" : "DESC";
-    const rows = db
-      .prepare(
-        `SELECT m.id, m.timestamp, m.author_id, m.author_name,
+  const direction = order === "asc" ? "ASC" : "DESC";
+  const pageColumns = `m.id, m.timestamp, m.author_id, m.author_name,
                 m.author_global_name, m.author_bot, m.channel_id,
                 m.channel_name, substr(m.content, 1, 1200) AS content,
                 length(m.content) AS content_length,
                 m.attachment_count, m.reaction_count, m.reply_to_id,
-                m.edited, json_extract(m.raw, '$.embeds') AS embeds_json,
-                json_extract(m.raw, '$.sticker_items') AS stickers_json,
-                json_extract(m.raw, '$.author.avatar_url') AS author_avatar_url,
-                json_extract(m.raw, '$.mentions') AS mentions_json
+                m.edited, m.raw`;
+
+  let rows: Array<Record<string, unknown>>;
+  if (filter.where !== "") {
+    const rowidRows = db
+      .prepare(
+        `SELECT m.rowid AS rowid
          FROM ${filter.from}${filter.where}
          ORDER BY m.timestamp ${direction}, m.id ${direction}
          LIMIT ? OFFSET ?`
       )
-      .all(...filter.params, limit, offset) as Array<Record<string, unknown>>;
-    const reactionsByMessage = new Map<
-      string,
-      Array<{ emoji: string; emoji_id: string | null; count: number }>
-    >();
-    const ids = rows.map((row) => sqlValue(row.id)).filter(Boolean);
-    if (ids.length) {
-      const placeholders = ids.map(() => "?").join(", ");
-      const reactionRows = db
+      .all(...filter.params, limit, offset) as Array<{ rowid?: number }>;
+    if (rowidRows.length === 0) {
+      rows = [];
+    } else {
+      const rowids = rowidRows.map((row) => asNumber(row.rowid));
+      const placeholders = rowids.map(() => "?").join(", ");
+      rows = db
         .prepare(
-          `SELECT message_id, emoji, emoji_id, count FROM reactions
-           WHERE message_id IN (${placeholders})
-           ORDER BY count DESC, emoji ASC`
+          `SELECT ${pageColumns}
+           FROM messages m
+           WHERE m.rowid IN (${placeholders})
+           ORDER BY m.timestamp ${direction}, m.id ${direction}`
         )
-        .all(...ids) as Array<Record<string, unknown>>;
-      for (const reaction of reactionRows) {
-        const messageId = sqlValue(reaction.message_id);
-        if (!messageId) continue;
-        const list = reactionsByMessage.get(messageId) ?? [];
-        list.push({
-          emoji: sqlValue(reaction.emoji) || "?",
-          emoji_id: sqlValue(reaction.emoji_id) || null,
-          count: asNumber(reaction.count),
-        });
-        reactionsByMessage.set(messageId, list);
-      }
+        .all(...rowids) as Array<Record<string, unknown>>;
     }
-    return {
-      messages: rows.map((row) => ({
+  } else {
+    rows = db
+      .prepare(
+        `SELECT ${pageColumns}
+         FROM messages m
+         ORDER BY m.timestamp ${direction}, m.id ${direction}
+         LIMIT ? OFFSET ?`
+      )
+      .all(limit, offset) as Array<Record<string, unknown>>;
+  }
+
+  let total: number;
+  if (!hasFilters(filters) && record.message_count !== null) {
+    total = record.message_count;
+  } else if (offset === 0 && rows.length < limit) {
+    total = rows.length;
+  } else {
+    const countKey = `${id}:${record.modified_at}:${canonicalFilterKey(filters)}`;
+    const cachedCount = countCache.get(countKey);
+    if (cachedCount !== undefined) {
+      lruSet(countCache, countKey, cachedCount);
+      total = cachedCount;
+    } else {
+      const isSoleFtsFilter =
+        Boolean(filters.q?.trim()) &&
+        !filters.author &&
+        !filters.channel &&
+        !filters.from &&
+        !filters.to &&
+        filters.weekday === undefined &&
+        filters.hour === undefined &&
+        !filters.content &&
+        ftsQuery(filters.q ?? "")?.mode === "fts";
+      const totalRow = isSoleFtsFilter
+        ? (db
+            .prepare(
+              "SELECT COUNT(*) AS total FROM messages_fts WHERE messages_fts MATCH ?"
+            )
+            .get(filter.params[0]) as { total?: number } | undefined)
+        : (db
+            .prepare(
+              `SELECT COUNT(*) AS total FROM ${filter.from}${filter.where}`
+            )
+            .get(...filter.params) as { total?: number } | undefined);
+      total = asNumber(totalRow?.total);
+      lruSet(countCache, countKey, total);
+    }
+  }
+
+  const reactionsByMessage = new Map<
+    string,
+    Array<{ emoji: string; emoji_id: string | null; count: number }>
+  >();
+  const reactedIds = rows
+    .filter((row) => asNumber(row.reaction_count) > 0)
+    .map((row) => sqlValue(row.id))
+    .filter(Boolean);
+  if (reactedIds.length) {
+    const placeholders = reactedIds.map(() => "?").join(", ");
+    const reactionRows = db
+      .prepare(
+        `SELECT message_id, emoji, emoji_id, count FROM reactions
+         WHERE message_id IN (${placeholders})
+         ORDER BY count DESC, emoji ASC`
+      )
+      .all(...reactedIds) as Array<Record<string, unknown>>;
+    for (const reaction of reactionRows) {
+      const messageId = sqlValue(reaction.message_id);
+      if (!messageId) continue;
+      const list = reactionsByMessage.get(messageId) ?? [];
+      list.push({
+        emoji: sqlValue(reaction.emoji) || "?",
+        emoji_id: sqlValue(reaction.emoji_id) || null,
+        count: asNumber(reaction.count),
+      });
+      reactionsByMessage.set(messageId, list);
+    }
+  }
+
+  return {
+    messages: rows.map((row) => {
+      const rawFields = parseRawSummaryFields(row.raw);
+      return {
         id: sqlValue(row.id),
         timestamp: sqlValue(row.timestamp),
         author_id: sqlValue(row.author_id) || null,
         author_name: sqlValue(row.author_name) || null,
         author_global_name: sqlValue(row.author_global_name) || null,
-        author_avatar_url: httpUrl(row.author_avatar_url),
+        author_avatar_url: rawFields.author_avatar_url,
         author_bot: Boolean(row.author_bot),
         channel_id: sqlValue(row.channel_id) || null,
         channel_name: sqlValue(row.channel_name) || null,
@@ -1947,17 +2277,18 @@ export function queryMessages(
         attachment_count: asNumber(row.attachment_count),
         reaction_count: asNumber(row.reaction_count),
         reactions: reactionsByMessage.get(sqlValue(row.id)) ?? [],
-        embeds: parseEmbedSummary(row.embeds_json),
-        stickers: parseStickers(row.stickers_json),
-        mentions: parseMentions(row.mentions_json),
+        embeds: rawFields.embeds,
+        stickers: rawFields.stickers,
+        mentions: rawFields.mentions,
         reply_to_id: sqlValue(row.reply_to_id) || null,
         edited: Boolean(row.edited),
-      })),
-      total,
-      offset,
-      limit,
-      has_more: offset + rows.length < total,
-    };
+      };
+    }),
+    total,
+    offset,
+    limit,
+    has_more: offset + rows.length < total,
+  };
 }
 
 export function queryMessage(
@@ -2128,6 +2459,7 @@ export function queryStats(
         count: asNumber(row.count),
       }));
 
+    const unfiltered = !hasFilters(filters);
     const tableQuery = (
       table: string,
       alias: string,
@@ -2136,16 +2468,26 @@ export function queryStats(
       order: string,
       limit: number
     ) =>
-      db
-        .prepare(
-          `SELECT ${columns}
-           FROM ${table}
-           JOIN messages m ON m.id = ${alias}.message_id${ftsJoin}${filter.where}
-           GROUP BY ${groupBy}
-           ORDER BY ${order}
-           LIMIT ?`
-        )
-        .all(...filter.params, limit) as Array<Record<string, unknown>>;
+      unfiltered
+        ? (db
+            .prepare(
+              `SELECT ${columns}
+               FROM ${table}
+               GROUP BY ${groupBy}
+               ORDER BY ${order}
+               LIMIT ?`
+            )
+            .all(limit) as Array<Record<string, unknown>>)
+        : (db
+            .prepare(
+              `SELECT ${columns}
+               FROM ${table}
+               JOIN messages m ON m.id = ${alias}.message_id${ftsJoin}${filter.where}
+               GROUP BY ${groupBy}
+               ORDER BY ${order}
+               LIMIT ?`
+            )
+            .all(...filter.params, limit) as Array<Record<string, unknown>>);
 
     const attachmentTypes = tableQuery(
       "attachments a",
@@ -2180,27 +2522,37 @@ export function queryStats(
       40
     );
 
-    const linkMessages = db
-      .prepare(
-        `SELECT COUNT(DISTINCT l.message_id) AS count
-         FROM links l JOIN messages m ON m.id = l.message_id${ftsJoin}${filter.where}`
-      )
-      .get(...filter.params) as { count?: number } | undefined;
+    const linkMessages = unfiltered
+      ? (db
+          .prepare("SELECT COUNT(DISTINCT message_id) AS count FROM links")
+          .get() as { count?: number } | undefined)
+      : (db
+          .prepare(
+            `SELECT COUNT(DISTINCT l.message_id) AS count
+             FROM links l JOIN messages m ON m.id = l.message_id${ftsJoin}${filter.where}`
+          )
+          .get(...filter.params) as { count?: number } | undefined);
 
-    const medianOffset = Math.floor(total / 2);
-    const median =
-      total > 0
-        ? (db
-            .prepare(
-              `SELECT length(m.content) AS len
-               FROM ${filter.from}${filter.where}
-               ORDER BY len ASC
-               LIMIT 1 OFFSET ?`
-            )
-            .get(...filter.params, medianOffset) as
-            | { len?: number }
-            | undefined)
-        : undefined;
+    let medianLength = 0;
+    if (total > 0) {
+      const medianTarget = Math.floor(total / 2);
+      const histRows = db
+        .prepare(
+          `SELECT length(m.content) AS len, COUNT(*) AS cnt
+           FROM ${filter.from}${filter.where}
+           GROUP BY len
+           ORDER BY len ASC`
+        )
+        .all(...filter.params) as Array<{ len?: number; cnt?: number }>;
+      let cumulative = 0;
+      for (const row of histRows) {
+        cumulative += asNumber(row.cnt);
+        if (cumulative > medianTarget) {
+          medianLength = asNumber(row.len);
+          break;
+        }
+      }
+    }
 
     const messageShape =
       "m.id AS id, m.timestamp AS timestamp, m.author_name AS author_name, substr(m.content, 1, 220) AS content, length(m.content) AS length";
@@ -2296,7 +2648,7 @@ export function queryStats(
     edited: asNumber(summary?.edited),
     replies: asNumber(summary?.replies),
     average_length: round1(asNumber(summary?.average_length)),
-    median_length: asNumber(median?.len),
+    median_length: medianLength,
     messages_per_active_day: activeDays
       ? round1(total / activeDays)
       : 0,
@@ -2348,19 +2700,13 @@ export function queryStats(
         : null,
     activity: activityRows,
     clock: clockRows,
-    top_authors: facetQuery(
-      db,
-      "author",
-      filter.from,
-      filter.where,
-      filter.params
+    top_authors: (
+      (unfiltered ? facetsCache.get(`${id}:${record.modified_at}`)?.authors : undefined) ??
+      facetQuery(db, "author", filter.from, filter.where, filter.params)
     ).slice(0, 10),
-    top_channels: facetQuery(
-      db,
-      "channel",
-      filter.from,
-      filter.where,
-      filter.params
+    top_channels: (
+      (unfiltered ? facetsCache.get(`${id}:${record.modified_at}`)?.channels : undefined) ??
+      facetQuery(db, "channel", filter.from, filter.where, filter.params)
     ).slice(0, 10),
     attachment_types: attachmentTypes.map((row) => ({
       type: sqlValue(row.type) || "unknown",
@@ -2412,9 +2758,13 @@ function lookupAuthorProfile(
               author_global_name,
               json_extract(raw, '$.author.avatar_url') AS avatar_url
        FROM messages
-       WHERE author_id = ?
-       ORDER BY timestamp DESC, id DESC
-       LIMIT 1`
+       WHERE rowid = (
+         SELECT rowid
+         FROM messages
+         WHERE author_id = ?
+         ORDER BY timestamp DESC, id DESC
+         LIMIT 1
+       )`
     )
     .get(authorId) as
     | {
@@ -2478,20 +2828,102 @@ function countAuthorsMessagesBatch(
   return counts;
 }
 
-function buildCheckpointAuthor(
-  db: DatabaseSync,
-  authorId: string,
-  count: number,
-  denominator: number
-): CheckpointAuthor {
-  const profile = lookupAuthorProfile(db, authorId);
+function clampScore(value: number): number {
+  if (!Number.isFinite(value)) return 0;
+  return Math.max(0, Math.min(100, Math.round(value)));
+}
+
+function round2(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function pad2(value: number): string {
+  return String(((value % 24) + 24) % 24).padStart(2, "0");
+}
+
+function daysInCalendarYear(year: number): number {
+  return (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0 ? 366 : 365;
+}
+
+function medianFromSecHistogram(hist: Map<number, number>, count: number): number {
+  if (count <= 0) return 0;
+  const target = Math.floor(count / 2);
+  const keys = [...hist.keys()].sort((a, b) => a - b);
+  let cumulative = 0;
+  for (const sec of keys) {
+    cumulative += hist.get(sec) ?? 0;
+    if (cumulative > target) return sec;
+  }
+  return keys[keys.length - 1] ?? 0;
+}
+
+function emptyCheckpointDynamics(): CheckpointDynamics {
   return {
-    id: authorId,
-    username: profile?.username ?? authorId,
-    display_name: profile?.display_name ?? authorId,
-    avatar_url: profile?.avatar_url ?? null,
-    count,
-    share: denominator > 0 ? count / denominator : 0,
+    conversation_starters: [],
+    conversation_closers: [],
+    silence_breakers: [],
+    fastest_responders: [],
+    ping_pong_pairs: [],
+    longest_monologue: null,
+    avg_burst_length: 0,
+  };
+}
+
+function emptyCheckpointTimeRecords(): CheckpointTimeRecords {
+  return {
+    midnight_to_5am_count: 0,
+    midnight_to_5am_share: 0,
+    weekend_share: 0,
+    weekday_share: 0,
+    weekend_persona: "always-on",
+    peak_single_hour: null,
+    peak_single_day_vs_avg: 0,
+    active_day_coverage: 0,
+    longest_streak_range: null,
+  };
+}
+
+function emptyCheckpointContentGems(): CheckpointContentGems {
+  return {
+    most_reacted: null,
+    distinctive_words: [],
+    laugh_signature: null,
+    question_rate: 0,
+    caps_rate: 0,
+    one_word_rate: 0,
+    double_text_rate: 0,
+  };
+}
+
+function emptyCheckpointSocialExtras(): CheckpointSocialExtras {
+  return {
+    inseparable_duos: [],
+    one_sided_crushes: [],
+    channel_cliques: [],
+  };
+}
+
+function emptyCheckpointExtras(): CheckpointExtras {
+  return {
+    chronotype: {
+      id: "daywalker",
+      title: "Daywalker",
+      peak_window: "10:00–16:00",
+      hourly_24: Array.from({ length: 24 }, () => 0),
+    },
+    chat_dna: {
+      verbosity: 0,
+      nocturnal: 0,
+      social: 0,
+      expressive: 0,
+      multimedia: 0,
+    },
+    cursed_hours: {
+      most_chaotic_minute_pace: 0,
+      ghost_town_hour: 0,
+      sleep_window: "00:00–04:00",
+    },
+    milestones: [],
   };
 }
 
@@ -2674,18 +3106,54 @@ export function queryCheckpoint(
   const yearSqlFilter = buildFilter(yearFilters, false);
   const filter = buildFilter(filters, false);
 
-  // 1. Available calendar years across the full archive (unfiltered).
-  const yearRows = db
-    .prepare(
-      `SELECT DISTINCT strftime('%Y', timestamp, 'localtime') AS year
-       FROM messages
-       WHERE strftime('%Y', timestamp, 'localtime') GLOB '[0-9][0-9][0-9][0-9]'
-       ORDER BY year DESC`
-    )
-    .all() as Array<{ year?: string }>;
-  const availableYears = yearRows
-    .map((row) => Number.parseInt(sqlValue(row.year), 10))
-    .filter((value) => Number.isInteger(value));
+  // 1. Available calendar years across the full archive (unfiltered, cached).
+  const yearsCacheKey = `${id}:${record.modified_at}:${tz.timezone}:${tz.timezone_label}`;
+  let availableYears = availableYearsCache.get(yearsCacheKey);
+  if (availableYears) {
+    lruSet(availableYearsCache, yearsCacheKey, availableYears);
+  } else {
+    const yearRows = db
+      .prepare(
+        `SELECT year
+         FROM (
+           SELECT DISTINCT strftime('%Y', timestamp, 'localtime') AS year
+           FROM messages
+         )
+         WHERE year GLOB '[0-9][0-9][0-9][0-9]'
+         ORDER BY year DESC`
+      )
+      .all() as Array<{ year?: string }>;
+    availableYears = yearRows
+      .map((row) => Number.parseInt(sqlValue(row.year), 10))
+      .filter((value) => Number.isInteger(value));
+    lruSet(availableYearsCache, yearsCacheKey, availableYears);
+  }
+
+  // Shared author profile memo for all Checkpoint author lookups.
+  const profileMemo = new Map<string, ReturnType<typeof lookupAuthorProfile>>();
+  const getProfile = (authorId: string) => {
+    if (!profileMemo.has(authorId)) {
+      profileMemo.set(authorId, lookupAuthorProfile(db, authorId));
+    }
+    return profileMemo.get(authorId) ?? null;
+  };
+  const toAuthor = (
+    authorId: string,
+    msgCount: number,
+    totalBase: number
+  ): CheckpointAuthor => {
+    const profile = getProfile(authorId);
+    const username = profile?.username || authorId;
+    const displayName = profile?.display_name || username;
+    return {
+      id: authorId,
+      username,
+      display_name: displayName,
+      avatar_url: profile?.avatar_url ?? null,
+      count: msgCount,
+      share: totalBase > 0 ? msgCount / totalBase : 0,
+    };
+  };
 
   // 2. Code and media ratios for the filtered scope.
   const ratioRow = db
@@ -2702,7 +3170,7 @@ export function queryCheckpoint(
   const codeRate = stats.total > 0 ? codeMessages / stats.total : 0;
   const mediaRate = stats.total > 0 ? mediaMessages / stats.total : 0;
 
-  // 3. Top 5 authors with display names and avatar URLs (via index lookups).
+  // 3. Top 5 authors with display names and avatar URLs (via shared profileMemo).
   const topAuthorRows = db
     .prepare(
       `SELECT m.author_id AS id,
@@ -2720,7 +3188,7 @@ export function queryCheckpoint(
       count: asNumber(row.count),
     }))
     .filter((row) => row.id)
-    .map((row) => buildCheckpointAuthor(db, row.id, row.count, stats.total));
+    .map((row) => toAuthor(row.id, row.count, stats.total));
 
   // 4. Scope total, focus author rank & share when author-focused.
   let scopeTotal = stats.total;
@@ -2736,7 +3204,7 @@ export function queryCheckpoint(
     scopeTotal = asNumber(scopeRow?.total);
     authorShare = scopeTotal > 0 ? stats.total / scopeTotal : 0;
 
-    const profile = lookupAuthorProfile(db, author);
+    const profile = getProfile(author);
     if (profile || stats.total > 0) {
       let rank: number | null = null;
       if (stats.total > 0) {
@@ -2772,26 +3240,13 @@ export function queryCheckpoint(
   //    computed from a single reply-join pass.
   let topSidekick: CheckpointSidekick | null = null;
   const relationScope = author ? yearSqlFilter : filter;
-  const profileMemo = new Map<string, ReturnType<typeof lookupAuthorProfile>>();
-  const getProfile = (authorId: string) => {
-    if (!profileMemo.has(authorId)) {
-      profileMemo.set(authorId, lookupAuthorProfile(db, authorId));
-    }
-    return profileMemo.get(authorId) ?? null;
-  };
-  const toAuthor = (authorId: string, msgCount: number, totalBase: number): CheckpointAuthor => {
-    const profile = getProfile(authorId);
-    const username = profile?.username || authorId;
-    const displayName = profile?.display_name || username;
-    return {
-      id: authorId,
-      username,
-      display_name: displayName,
-      avatar_url: profile?.avatar_url ?? null,
-      count: msgCount,
-      share: totalBase > 0 ? msgCount / totalBase : 0,
-    };
-  };
+  const replyPairsForSocial: Array<{
+    a: string;
+    b: string;
+    aToB: number;
+    bToA: number;
+    total: number;
+  }> = [];
 
   let relationNodes: CheckpointRelationNode[] = [];
   let relationEdges: CheckpointRelationEdge[] = [];
@@ -2833,6 +3288,16 @@ export function queryCheckpoint(
       else entry.received += count;
       entry.total += count;
       partnerStats.set(partnerId, entry);
+    }
+
+    for (const [partnerId, pStats] of partnerStats.entries()) {
+      replyPairsForSocial.push({
+        a: author,
+        b: partnerId,
+        aToB: pStats.sent,
+        bToA: pStats.received,
+        total: pStats.total,
+      });
     }
 
     const sortedPartners = [...partnerStats.entries()].sort(
@@ -2960,6 +3425,10 @@ export function queryCheckpoint(
       pairAgg.set(key, pair);
     }
 
+    for (const pair of pairAgg.values()) {
+      replyPairsForSocial.push(pair);
+    }
+
     const topPair = [...pairAgg.values()].sort(
       (x, y) => y.total - x.total || x.a.localeCompare(y.a) || x.b.localeCompare(y.b)
     )[0];
@@ -3049,6 +3518,1090 @@ export function queryCheckpoint(
     )
     .get(...filter.params) as Record<string, unknown> | undefined;
 
+  // 7. Story-driven Checkpoint analytics (superlatives, dynamics, time_records,
+  //    content_gems, social_extras, extras).
+  let superlatives: CheckpointSuperlative[] = [];
+  let dynamics: CheckpointDynamics = emptyCheckpointDynamics();
+  let timeRecords: CheckpointTimeRecords = emptyCheckpointTimeRecords();
+  let contentGems: CheckpointContentGems = emptyCheckpointContentGems();
+  let socialExtras: CheckpointSocialExtras = emptyCheckpointSocialExtras();
+  let extras: CheckpointExtras = emptyCheckpointExtras();
+
+  if (stats.total > 0) {
+    // 7a. Single streaming pass over channel-ordered timeline for dynamics + double_text_rate.
+    const SESSION_GAP_SEC = 1800; // 30 min
+    const REVIVAL_GAP_SEC = 21600; // 6 hours
+    const QUICK_REPLY_SEC = 300; // 5 min
+
+    const starterCounts = new Map<string, number>();
+    const closerCounts = new Map<string, number>();
+    const revivalStats = new Map<string, { revivals: number; longestGapSec: number }>();
+    const responderHists = new Map<string, { count: number; hist: Map<number, number> }>();
+    const pingPongStats = new Map<
+      string,
+      { a: string; b: string; aToB: number; bToA: number; exchanges: number; hist: Map<number, number> }
+    >();
+    const dynAuthorCounts = new Map<string, number>();
+
+    const monologueState: {
+      best: {
+        authorId: string;
+        channelId: string | null;
+        channelName: string | null;
+        streakCount: number;
+        startedAt: string;
+        endedAt: string;
+      } | null;
+    } = { best: null };
+    let totalBurstMessages = 0;
+    let totalBursts = 0;
+    let doubleTextCount = 0;
+
+    let prevChannelId = "";
+    let prevAuthorId = "";
+    let prevAuthorBot = 0;
+    let prevTsMs = Number.NaN;
+
+    let burstAuthorId = "";
+    let burstAuthorBot = 0;
+    let burstChannelId = "";
+    let burstChannelName = "";
+    let burstCount = 0;
+    let burstStartTs = "";
+    let burstEndTs = "";
+
+    const flushBurst = () => {
+      if (burstCount <= 0) return;
+      if (!author || burstAuthorId === author) {
+        totalBurstMessages += burstCount;
+        totalBursts += 1;
+      }
+      if (
+        burstAuthorBot === 0 &&
+        burstAuthorId &&
+        burstCount >= 2 &&
+        (!author || burstAuthorId === author)
+      ) {
+        if (
+          !monologueState.best ||
+          burstCount > monologueState.best.streakCount ||
+          (burstCount === monologueState.best.streakCount && burstStartTs < monologueState.best.startedAt)
+        ) {
+          monologueState.best = {
+            authorId: burstAuthorId,
+            channelId: burstChannelId || null,
+            channelName: burstChannelName || burstChannelId || null,
+            streakCount: burstCount,
+            startedAt: burstStartTs,
+            endedAt: burstEndTs,
+          };
+        }
+      }
+      burstCount = 0;
+    };
+
+    const timelineStmt = db.prepare(
+      `SELECT m.channel_id AS channel_id,
+              m.channel_name AS channel_name,
+              m.author_id AS author_id,
+              m.author_bot AS author_bot,
+              m.timestamp AS timestamp
+       FROM ${relationScope.from}${relationScope.where}
+       ORDER BY m.channel_id ASC, m.timestamp ASC, m.id ASC`
+    );
+
+    for (const rawRow of timelineStmt.iterate(...relationScope.params)) {
+      const row = rawRow as Record<string, unknown>;
+      const chId = sqlValue(row.channel_id);
+      const chName = sqlValue(row.channel_name) || chId;
+      const aId = sqlValue(row.author_id);
+      const isBot = asNumber(row.author_bot) ? 1 : 0;
+      const ts = sqlValue(row.timestamp);
+      const tsMs = Date.parse(ts);
+
+      if (aId) {
+        dynAuthorCounts.set(aId, (dynAuthorCounts.get(aId) ?? 0) + 1);
+      }
+
+      const sameChannel = prevChannelId !== "" && chId === prevChannelId;
+      const gapSec =
+        sameChannel && Number.isFinite(tsMs) && Number.isFinite(prevTsMs)
+          ? Math.max(0, (tsMs - prevTsMs) / 1000)
+          : Number.POSITIVE_INFINITY;
+
+      if (!sameChannel || gapSec >= SESSION_GAP_SEC) {
+        if (prevAuthorId && prevAuthorBot === 0) {
+          closerCounts.set(prevAuthorId, (closerCounts.get(prevAuthorId) ?? 0) + 1);
+        }
+        flushBurst();
+
+        if (aId && isBot === 0) {
+          starterCounts.set(aId, (starterCounts.get(aId) ?? 0) + 1);
+        }
+        if (sameChannel && Number.isFinite(gapSec) && gapSec >= REVIVAL_GAP_SEC && aId && isBot === 0) {
+          const prevRev = revivalStats.get(aId) ?? { revivals: 0, longestGapSec: 0 };
+          prevRev.revivals += 1;
+          if (gapSec > prevRev.longestGapSec) prevRev.longestGapSec = gapSec;
+          revivalStats.set(aId, prevRev);
+        }
+
+        burstAuthorId = aId;
+        burstAuthorBot = isBot;
+        burstChannelId = chId;
+        burstChannelName = chName;
+        burstCount = 1;
+        burstStartTs = ts;
+        burstEndTs = ts;
+      } else {
+        if (aId === prevAuthorId && aId !== "") {
+          burstCount += 1;
+          burstEndTs = ts;
+          if (gapSec <= QUICK_REPLY_SEC && (!author || aId === author)) {
+            doubleTextCount += 1;
+          }
+        } else {
+          flushBurst();
+          burstAuthorId = aId;
+          burstAuthorBot = isBot;
+          burstChannelId = chId;
+          burstChannelName = chName;
+          burstCount = 1;
+          burstStartTs = ts;
+          burstEndTs = ts;
+
+          if (
+            isBot === 0 &&
+            prevAuthorBot === 0 &&
+            aId &&
+            prevAuthorId &&
+            gapSec <= QUICK_REPLY_SEC
+          ) {
+            const secBucket = Math.min(QUICK_REPLY_SEC, Math.max(0, Math.round(gapSec)));
+            const resp = responderHists.get(aId) ?? { count: 0, hist: new Map<number, number>() };
+            resp.count += 1;
+            resp.hist.set(secBucket, (resp.hist.get(secBucket) ?? 0) + 1);
+            responderHists.set(aId, resp);
+
+            const pa = prevAuthorId < aId ? prevAuthorId : aId;
+            const pb = prevAuthorId < aId ? aId : prevAuthorId;
+            const pKey = `${pa}\0${pb}`;
+            const pp = pingPongStats.get(pKey) ?? {
+              a: pa,
+              b: pb,
+              aToB: 0,
+              bToA: 0,
+              exchanges: 0,
+              hist: new Map<number, number>(),
+            };
+            if (aId === pa) pp.aToB += 1;
+            else pp.bToA += 1;
+            pp.exchanges += 1;
+            pp.hist.set(secBucket, (pp.hist.get(secBucket) ?? 0) + 1);
+            pingPongStats.set(pKey, pp);
+          }
+        }
+      }
+
+      prevChannelId = chId;
+      prevAuthorId = aId;
+      prevAuthorBot = isBot;
+      prevTsMs = tsMs;
+    }
+
+    if (prevAuthorId && prevAuthorBot === 0) {
+      closerCounts.set(prevAuthorId, (closerCounts.get(prevAuthorId) ?? 0) + 1);
+    }
+    flushBurst();
+
+    const dynBase = scopeTotal > 0 ? scopeTotal : stats.total;
+    const toDynAuthor = (authorId: string) =>
+      toAuthor(authorId, dynAuthorCounts.get(authorId) ?? 0, dynBase);
+
+    const conversationStarters = [...starterCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 5)
+      .map(([aId, cnt]) => ({ author: toDynAuthor(aId), count: cnt }));
+
+    const conversationClosers = [...closerCounts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 5)
+      .map(([aId, cnt]) => ({ author: toDynAuthor(aId), count: cnt }));
+
+    const silenceBreakers: CheckpointSilenceBreaker[] = [...revivalStats.entries()]
+      .sort(
+        (a, b) =>
+          b[1].revivals - a[1].revivals ||
+          b[1].longestGapSec - a[1].longestGapSec ||
+          a[0].localeCompare(b[0])
+      )
+      .slice(0, 5)
+      .map(([aId, info]) => ({
+        author: toDynAuthor(aId),
+        revivals: info.revivals,
+        longest_gap_sec: round1(info.longestGapSec),
+      }));
+
+    const responderCandidates = [...responderHists.entries()].map(([aId, info]) => ({
+      authorId: aId,
+      replies: info.count,
+      medianSec: medianFromSecHistogram(info.hist, info.count),
+    }));
+    const minResponderReplies = responderCandidates.some((c) => c.replies >= 3) ? 3 : 2;
+    const fastestResponders = responderCandidates
+      .filter((c) => c.replies >= minResponderReplies)
+      .sort(
+        (a, b) =>
+          a.medianSec - b.medianSec ||
+          b.replies - a.replies ||
+          a.authorId.localeCompare(b.authorId)
+      )
+      .slice(0, 5)
+      .map((c) => ({
+        author: toDynAuthor(c.authorId),
+        median_reply_sec: c.medianSec,
+        replies: c.replies,
+      }));
+
+    const pingPongPairs: CheckpointPingPongPair[] = [...pingPongStats.values()]
+      .filter((pp) => {
+        if (pp.exchanges < 2 || pp.aToB < 1 || pp.bToA < 1) return false;
+        if (author && pp.a !== author && pp.b !== author) return false;
+        return true;
+      })
+      .sort(
+        (x, y) =>
+          y.exchanges - x.exchanges ||
+          medianFromSecHistogram(x.hist, x.exchanges) -
+            medianFromSecHistogram(y.hist, y.exchanges) ||
+          x.a.localeCompare(y.a)
+      )
+      .slice(0, 5)
+      .map((pp) => {
+        const primaryId = author
+          ? author
+          : pp.aToB >= pp.bToA
+            ? pp.a
+            : pp.b;
+        const partnerId = primaryId === pp.a ? pp.b : pp.a;
+        return {
+          primary: toDynAuthor(primaryId),
+          partner: toDynAuthor(partnerId),
+          exchanges: pp.exchanges,
+          median_reply_sec: medianFromSecHistogram(pp.hist, pp.exchanges),
+        };
+      });
+
+    const monologueRecord: CheckpointMonologueRecord | null = monologueState.best
+      ? {
+          author: toDynAuthor(monologueState.best.authorId),
+          channel_id: monologueState.best.channelId,
+          channel_name: monologueState.best.channelName,
+          streak_count: monologueState.best.streakCount,
+          started_at: monologueState.best.startedAt,
+          ended_at: monologueState.best.endedAt,
+        }
+      : null;
+
+    dynamics = {
+      conversation_starters: conversationStarters,
+      conversation_closers: conversationClosers,
+      silence_breakers: silenceBreakers,
+      fastest_responders: fastestResponders,
+      ping_pong_pairs: pingPongPairs,
+      longest_monologue: monologueRecord,
+      avg_burst_length:
+        totalBursts > 0 ? round1(totalBurstMessages / totalBursts) : 0,
+    };
+
+    // 7b. Time records (clock + activity + single peak hour query).
+    const hourly24 = Array.from({ length: 24 }, () => 0);
+    let midnightTo5amCount = 0;
+    let weekendCount = 0;
+    for (const row of stats.clock) {
+      if (row.hour >= 0 && row.hour < 24) {
+        hourly24[row.hour] += row.count;
+      }
+      if (row.hour >= 0 && row.hour < 5) {
+        midnightTo5amCount += row.count;
+      }
+      if (row.weekday === 0 || row.weekday === 6) {
+        weekendCount += row.count;
+      }
+    }
+    const midnightTo5amShare = midnightTo5amCount / stats.total;
+    const weekendShare = weekendCount / stats.total;
+    const weekdayShare = 1 - weekendShare;
+    const weekendPersona: CheckpointTimeRecords["weekend_persona"] =
+      weekendShare >= 0.36
+        ? "weekend-warrior"
+        : weekendShare <= 0.2
+          ? "weekday-grinder"
+          : "always-on";
+
+    const peakHourRow = db
+      .prepare(
+        `SELECT strftime('%Y-%m-%d %H:00', m.timestamp, 'localtime') AS hour_bucket,
+                COUNT(*) AS count
+         FROM ${filter.from}${filter.where}
+         GROUP BY hour_bucket
+         ORDER BY count DESC, hour_bucket ASC
+         LIMIT 1`
+      )
+      .get(...filter.params) as { hour_bucket?: string; count?: number } | undefined;
+
+    let peakSingleHour: CheckpointPeakHourRecord | null = null;
+    if (peakHourRow?.hour_bucket && asNumber(peakHourRow.count) > 0) {
+      const hourBucket = sqlValue(peakHourRow.hour_bucket);
+      const dayPart = hourBucket.slice(0, 10);
+      const topChRow = db
+        .prepare(
+          `SELECT COALESCE(NULLIF(m.channel_name, ''), m.channel_id) AS channel_name,
+                  COUNT(*) AS cnt
+           FROM ${filter.from}
+           ${filter.where ? `${filter.where} AND` : "WHERE"}
+             m.timestamp >= date(?, '-1 day')
+             AND m.timestamp <= date(?, '+2 day')
+             AND strftime('%Y-%m-%d %H:00', m.timestamp, 'localtime') = ?
+           GROUP BY m.channel_id
+           ORDER BY cnt DESC, channel_name ASC
+           LIMIT 1`
+        )
+        .get(...filter.params, dayPart, dayPart, hourBucket) as
+        | { channel_name?: string }
+        | undefined;
+      peakSingleHour = {
+        hour_bucket: hourBucket,
+        count: asNumber(peakHourRow.count),
+        top_channel: sqlValue(topChRow?.channel_name) || null,
+      };
+    }
+
+    let bestStreakStart = "";
+    let bestStreakEnd = "";
+    let bestStreakDays = 0;
+    let curStreakStart = "";
+    let curStreakDays = 0;
+    let prevDayMs = 0;
+    for (const row of stats.activity) {
+      const dayMs = Date.parse(`${row.day}T00:00:00Z`);
+      if (!Number.isFinite(dayMs)) continue;
+      if (prevDayMs && dayMs - prevDayMs === 86_400_000) {
+        curStreakDays += 1;
+      } else {
+        curStreakStart = row.day;
+        curStreakDays = 1;
+      }
+      prevDayMs = dayMs;
+      if (curStreakDays > bestStreakDays) {
+        bestStreakDays = curStreakDays;
+        bestStreakStart = curStreakStart;
+        bestStreakEnd = row.day;
+      }
+    }
+
+    let activeDayCoverage = 0;
+    if (stats.active_days > 0) {
+      if (year !== null) {
+        activeDayCoverage = Math.min(1, stats.active_days / daysInCalendarYear(year));
+      } else if (stats.activity.length > 0) {
+        const firstDayMs = Date.parse(`${stats.activity[0].day}T00:00:00Z`);
+        const lastDayMs = Date.parse(
+          `${stats.activity[stats.activity.length - 1].day}T00:00:00Z`
+        );
+        const spanDays =
+          Number.isFinite(firstDayMs) && Number.isFinite(lastDayMs)
+            ? Math.max(1, Math.round((lastDayMs - firstDayMs) / 86_400_000) + 1)
+            : stats.active_days;
+        activeDayCoverage = Math.min(1, stats.active_days / spanDays);
+      }
+    }
+
+    const avgPerActiveDay =
+      stats.active_days > 0 ? stats.total / stats.active_days : 0;
+    const peakSingleDayVsAvg =
+      stats.busiest_day && avgPerActiveDay > 0
+        ? round1(stats.busiest_day.count / avgPerActiveDay)
+        : 0;
+
+    timeRecords = {
+      midnight_to_5am_count: midnightTo5amCount,
+      midnight_to_5am_share: midnightTo5amShare,
+      weekend_share: weekendShare,
+      weekday_share: weekdayShare,
+      weekend_persona: weekendPersona,
+      peak_single_hour: peakSingleHour,
+      peak_single_day_vs_avg: peakSingleDayVsAvg,
+      active_day_coverage: activeDayCoverage,
+      longest_streak_range:
+        bestStreakDays > 0
+          ? { start: bestStreakStart, end: bestStreakEnd, days: bestStreakDays }
+          : null,
+    };
+
+    // 7c. Content gems: most_reacted, laugh_signature, rates, distinctive_words.
+    const mostReactedRow = db
+      .prepare(
+        `SELECT ${highlightCols}, m.reaction_count AS reaction_count
+         FROM ${filter.from}
+         ${filter.where ? `${filter.where} AND` : "WHERE"} m.reaction_count > 0
+         ORDER BY m.reaction_count DESC, m.timestamp DESC, m.id DESC
+         LIMIT 1`
+      )
+      .get(...filter.params) as Record<string, unknown> | undefined;
+
+    let mostReacted: CheckpointReactedMessage | null = null;
+    const baseReacted = toHighlightMessage(mostReactedRow);
+    if (baseReacted && mostReactedRow) {
+      const rxRows = db
+        .prepare(
+          `SELECT emoji, emoji_id, count
+           FROM reactions
+           WHERE message_id = ?
+           ORDER BY count DESC, emoji ASC
+           LIMIT 6`
+        )
+        .all(baseReacted.id) as Array<Record<string, unknown>>;
+      mostReacted = {
+        ...baseReacted,
+        reaction_count: asNumber(mostReactedRow.reaction_count),
+        top_reactions: rxRows.map((rx) => ({
+          emoji: sqlValue(rx.emoji) || "?",
+          emoji_id: sqlValue(rx.emoji_id) || null,
+          count: asNumber(rx.count),
+        })),
+      };
+    }
+
+    const gemRow = db
+      .prepare(
+        `SELECT SUM(CASE WHEN instr(m.content, '?') > 0 OR instr(m.content, '？') > 0 THEN 1 ELSE 0 END) AS question_cnt,
+                SUM(CASE WHEN length(trim(m.content)) >= 4
+                              AND m.content GLOB '*[A-Z]*[A-Z]*[A-Z]*[A-Z]*'
+                              AND m.content NOT GLOB '*[a-z]*' THEN 1 ELSE 0 END) AS caps_cnt,
+                SUM(CASE WHEN length(trim(m.content)) > 0
+                              AND instr(trim(m.content), ' ') = 0
+                              AND instr(trim(m.content), char(10)) = 0
+                              AND instr(trim(m.content), char(9)) = 0 THEN 1 ELSE 0 END) AS one_word_cnt,
+                SUM(CASE WHEN lower(m.content) LIKE '%lol%'
+                              OR lower(m.content) LIKE '%lmao%'
+                              OR lower(m.content) LIKE '%lmfao%'
+                              OR lower(m.content) LIKE '%rofl%' THEN 1 ELSE 0 END) AS laugh_lol,
+                SUM(CASE WHEN lower(m.content) LIKE '%haha%'
+                              OR lower(m.content) LIKE '%hehe%'
+                              OR lower(m.content) LIKE '%hihi%' THEN 1 ELSE 0 END) AS laugh_haha,
+                SUM(CASE WHEN instr(m.content, '哈哈') > 0
+                              OR instr(m.content, '笑死') > 0
+                              OR instr(m.content, '笑翻') > 0
+                              OR instr(m.content, 'ㅋㅋ') > 0
+                              OR instr(m.content, 'ｗｗ') > 0 THEN 1 ELSE 0 END) AS laugh_cjk,
+                SUM(CASE WHEN instr(m.content, '😂') > 0
+                              OR instr(m.content, '🤣') > 0
+                              OR instr(m.content, '😆') > 0
+                              OR instr(m.content, '😹') > 0 THEN 1 ELSE 0 END) AS laugh_emoji,
+                SUM(CASE WHEN instr(m.content, '💀') > 0
+                              OR instr(m.content, '☠') > 0
+                              OR lower(m.content) LIKE '%im dead%'
+                              OR lower(m.content) LIKE '%i''m dead%' THEN 1 ELSE 0 END) AS laugh_skull
+         FROM ${filter.from}${filter.where}`
+      )
+      .get(...filter.params) as Record<string, unknown> | undefined;
+
+    const questionRate = asNumber(gemRow?.question_cnt) / stats.total;
+    const capsRate = asNumber(gemRow?.caps_cnt) / stats.total;
+    const oneWordRate = asNumber(gemRow?.one_word_cnt) / stats.total;
+    const doubleTextRate = doubleTextCount / stats.total;
+
+    const laughCandidates: Array<{
+      style: CheckpointLaughSignature["style"];
+      label: string;
+      count: number;
+    }> = [
+      { style: "lol-lmao", label: "lol / lmao", count: asNumber(gemRow?.laugh_lol) },
+      { style: "haha", label: "haha / hehe", count: asNumber(gemRow?.laugh_haha) },
+      { style: "cjk-laugh", label: "哈哈 / 笑死", count: asNumber(gemRow?.laugh_cjk) },
+      { style: "emoji-laugh", label: "😂 / 🤣", count: asNumber(gemRow?.laugh_emoji) },
+      { style: "skull-dead", label: "💀 / dead", count: asNumber(gemRow?.laugh_skull) },
+    ];
+    laughCandidates.sort((a, b) => b.count - a.count);
+    const topLaugh = laughCandidates[0];
+    const laughSignature: CheckpointLaughSignature =
+      topLaugh && topLaugh.count > 0
+        ? {
+            style: topLaugh.style,
+            label: topLaugh.label,
+            count: topLaugh.count,
+            rate: topLaugh.count / stats.total,
+          }
+        : {
+            style: "stoic",
+            label: "Stoic",
+            count: 0,
+            rate: 0,
+          };
+
+    // Distinctive words (author vs year/server scope, or year vs all-time).
+    let distinctiveWords: CheckpointDistinctiveWord[] = [];
+    const baselineFilter = author
+      ? yearSqlFilter
+      : year !== null
+        ? buildFilter({}, false)
+        : null;
+    if (baselineFilter) {
+      const targetWordRows = db
+        .prepare(
+          `SELECT w.word AS word, SUM(w.count) AS cnt
+           FROM words w
+           JOIN messages m ON m.id = w.message_id${filter.where}
+           GROUP BY w.word
+           ORDER BY cnt DESC, w.word ASC
+           LIMIT 60`
+        )
+        .all(...filter.params) as Array<{ word?: string; cnt?: number }>;
+
+      const targetTotalRow = db
+        .prepare(
+          `SELECT SUM(w.count) AS total
+           FROM words w
+           JOIN messages m ON m.id = w.message_id${filter.where}`
+        )
+        .get(...filter.params) as { total?: number } | undefined;
+      const targetTotalWords = asNumber(targetTotalRow?.total);
+
+      const candidateWords = targetWordRows
+        .map((r) => ({ word: sqlValue(r.word), count: asNumber(r.cnt) }))
+        .filter((r) => r.word && r.count > 0);
+
+      if (candidateWords.length > 0 && targetTotalWords > 0) {
+        const baseTotalRow = baselineFilter.where
+          ? (db
+              .prepare(
+                `SELECT SUM(w.count) AS total
+                 FROM words w
+                 JOIN messages m ON m.id = w.message_id${baselineFilter.where}`
+              )
+              .get(...baselineFilter.params) as { total?: number } | undefined)
+          : (db
+              .prepare("SELECT SUM(count) AS total FROM words")
+              .get() as { total?: number } | undefined);
+        const baseTotalWords = asNumber(baseTotalRow?.total);
+
+        if (baseTotalWords > targetTotalWords) {
+          const ph = candidateWords.map(() => "?").join(", ");
+          const baseWordRows = baselineFilter.where
+            ? (db
+                .prepare(
+                  `SELECT w.word AS word, SUM(w.count) AS cnt
+                   FROM words w
+                   JOIN messages m ON m.id = w.message_id
+                   ${baselineFilter.where} AND w.word IN (${ph})
+                   GROUP BY w.word`
+                )
+                .all(
+                  ...baselineFilter.params,
+                  ...candidateWords.map((w) => w.word)
+                ) as Array<{ word?: string; cnt?: number }>)
+            : (db
+                .prepare(
+                  `SELECT word, SUM(count) AS cnt
+                   FROM words
+                   WHERE word IN (${ph})
+                   GROUP BY word`
+                )
+                .all(...candidateWords.map((w) => w.word)) as Array<{
+                word?: string;
+                cnt?: number;
+              }>);
+          const baseMap = new Map<string, number>();
+          for (const row of baseWordRows) {
+            baseMap.set(sqlValue(row.word), asNumber(row.cnt));
+          }
+          const minWordCount = candidateWords.some((w) => w.count >= 2) ? 2 : 1;
+          distinctiveWords = candidateWords
+            .filter((w) => w.count >= minWordCount)
+            .map((w) => {
+              const baseCnt = baseMap.get(w.word) ?? w.count;
+              const targetRate = (w.count + 0.5) / (targetTotalWords + 1);
+              const baseRate = (baseCnt + 0.5) / (baseTotalWords + 1);
+              return {
+                word: w.word,
+                count: w.count,
+                lift: round2(targetRate / baseRate),
+              };
+            })
+            .filter((w) => w.lift > 1)
+            .sort((a, b) => b.lift - a.lift || b.count - a.count || a.word.localeCompare(b.word))
+            .slice(0, 10);
+        }
+      }
+    }
+    if (distinctiveWords.length === 0 && stats.top_words.length > 0) {
+      distinctiveWords = stats.top_words.slice(0, 10).map((w) => ({
+        word: w.word,
+        count: w.count,
+        lift: 1,
+      }));
+    }
+
+    contentGems = {
+      most_reacted: mostReacted,
+      distinctive_words: distinctiveWords,
+      laugh_signature: laughSignature,
+      question_rate: questionRate,
+      caps_rate: capsRate,
+      one_word_rate: oneWordRate,
+      double_text_rate: doubleTextRate,
+    };
+
+    // 7d. Superlatives (12 awards, bot-excluded, min sample guard, max 2/author if >= 6 eligible).
+    const minSample = scopeTotal >= 200 ? 15 : scopeTotal >= 50 ? 5 : 3;
+    const superRows = db
+      .prepare(
+        `SELECT m.author_id AS author_id,
+                COUNT(*) AS msg_count,
+                SUM(CASE WHEN CAST(strftime('%H', m.timestamp, 'localtime') AS INTEGER) BETWEEN 0 AND 4 THEN 1 ELSE 0 END) AS night_cnt,
+                SUM(CASE WHEN CAST(strftime('%H', m.timestamp, 'localtime') AS INTEGER) BETWEEN 5 AND 8 THEN 1 ELSE 0 END) AS early_cnt,
+                AVG(CASE WHEN m.has_text = 1 THEN length(m.content) END) AS avg_len,
+                SUM(CASE WHEN length(trim(m.content)) > 0
+                              AND instr(trim(m.content), ' ') = 0
+                              AND instr(trim(m.content), char(10)) = 0
+                              AND instr(trim(m.content), char(9)) = 0 THEN 1 ELSE 0 END) AS one_word_cnt,
+                SUM(CASE WHEN instr(m.content, '?') > 0 OR instr(m.content, '？') > 0 THEN 1 ELSE 0 END) AS question_cnt,
+                SUM(CASE WHEN length(trim(m.content)) >= 4
+                              AND m.content GLOB '*[A-Z]*[A-Z]*[A-Z]*[A-Z]*'
+                              AND m.content NOT GLOB '*[a-z]*' THEN 1 ELSE 0 END) AS caps_cnt,
+                SUM(m.reaction_count) AS reaction_sum,
+                SUM(m.has_link) AS link_cnt,
+                SUM(CASE WHEN m.has_image = 1 OR m.has_video = 1 THEN 1 ELSE 0 END) AS media_cnt,
+                SUM(m.edited) AS edit_cnt,
+                SUM(m.has_sticker) AS sticker_cnt
+         FROM ${relationScope.from}
+         ${relationScope.where ? `${relationScope.where} AND` : "WHERE"}
+           m.author_bot = 0
+           AND COALESCE(m.author_id, '') <> ''
+         GROUP BY m.author_id
+         HAVING COUNT(*) >= ?`
+      )
+      .all(...relationScope.params, minSample) as Array<Record<string, unknown>>;
+
+    interface SuperRow {
+      authorId: string;
+      msgCount: number;
+      nightShare: number;
+      earlyShare: number;
+      avgLen: number;
+      oneWordShare: number;
+      questionShare: number;
+      capsShare: number;
+      reactionsPerMsg: number;
+      linkShare: number;
+      mediaShare: number;
+      revivals: number;
+      editShare: number;
+      stickerShare: number;
+    }
+
+    const eligibleSuper: SuperRow[] = superRows
+      .map((r) => {
+        const aId = sqlValue(r.author_id);
+        const cnt = asNumber(r.msg_count);
+        if (!aId || cnt <= 0) return null;
+        return {
+          authorId: aId,
+          msgCount: cnt,
+          nightShare: asNumber(r.night_cnt) / cnt,
+          earlyShare: asNumber(r.early_cnt) / cnt,
+          avgLen: asNumber(r.avg_len),
+          oneWordShare: asNumber(r.one_word_cnt) / cnt,
+          questionShare: asNumber(r.question_cnt) / cnt,
+          capsShare: asNumber(r.caps_cnt) / cnt,
+          reactionsPerMsg: asNumber(r.reaction_sum) / cnt,
+          linkShare: asNumber(r.link_cnt) / cnt,
+          mediaShare: asNumber(r.media_cnt) / cnt,
+          revivals: revivalStats.get(aId)?.revivals ?? 0,
+          editShare: asNumber(r.edit_cnt) / cnt,
+          stickerShare: asNumber(r.sticker_cnt) / cnt,
+        };
+      })
+      .filter((r): r is SuperRow => r !== null);
+
+    const maxAwardsPerAuthor = eligibleSuper.length >= 6 ? 2 : Number.POSITIVE_INFINITY;
+    const awardCounts = new Map<string, number>();
+
+    const superlativeSpecs: Array<{
+      id: CheckpointSuperlativeId;
+      title: string;
+      tagline: string;
+      score: (row: SuperRow) => number;
+      formatLabel: (val: number) => string;
+      minValue: number;
+    }> = [
+      {
+        id: "night-owl",
+        title: "Night Owl",
+        tagline: "Most active between midnight and 5 AM",
+        score: (r) => r.nightShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% late-night`,
+        minValue: 0.05,
+      },
+      {
+        id: "early-bird",
+        title: "Early Bird",
+        tagline: "First to clock in between 5 AM and 9 AM",
+        score: (r) => r.earlyShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% early morning`,
+        minValue: 0.05,
+      },
+      {
+        id: "novelist",
+        title: "The Novelist",
+        tagline: "Writes paragraphs where others write sentences",
+        score: (r) => r.avgLen,
+        formatLabel: (v) => `${Math.round(v)} avg chars`,
+        minValue: 30,
+      },
+      {
+        id: "one-word-sniper",
+        title: "One-Word Sniper",
+        tagline: "Maximum impact, minimum syllables",
+        score: (r) => r.oneWordShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% single-word`,
+        minValue: 0.1,
+      },
+      {
+        id: "question-machine",
+        title: "Question Machine",
+        tagline: "Always asking the next question",
+        score: (r) => r.questionShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% questions`,
+        minValue: 0.05,
+      },
+      {
+        id: "caps-shouter",
+        title: "Caps Shouter",
+        tagline: "Leaves Caps Lock on for emphasis",
+        score: (r) => r.capsShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% ALL CAPS`,
+        minValue: 0.01,
+      },
+      {
+        id: "reaction-magnet",
+        title: "Reaction Magnet",
+        tagline: "Pulls the highest reactions per message",
+        score: (r) => r.reactionsPerMsg,
+        formatLabel: (v) => `${round2(v)} reactions/msg`,
+        minValue: 0.05,
+      },
+      {
+        id: "link-curator",
+        title: "Link Curator",
+        tagline: "Always dropping articles, clips, and receipts",
+        score: (r) => r.linkShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% with links`,
+        minValue: 0.05,
+      },
+      {
+        id: "media-hoarder",
+        title: "Media Hoarder",
+        tagline: "Speaks fluently in images and videos",
+        score: (r) => r.mediaShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% media`,
+        minValue: 0.05,
+      },
+      {
+        id: "ghost-reviver",
+        title: "Ghost Reviver",
+        tagline: "Brings quiet channels back from 6h+ silence",
+        score: (r) => r.revivals,
+        formatLabel: (v) => `${Math.round(v)} revivals`,
+        minValue: 1,
+      },
+      {
+        id: "edit-perfectionist",
+        title: "Edit Perfectionist",
+        tagline: "Never met a typo they didn't fix",
+        score: (r) => r.editShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% edited`,
+        minValue: 0.03,
+      },
+      {
+        id: "sticker-goblin",
+        title: "Sticker Goblin",
+        tagline: "Keeps the sticker drawer working overtime",
+        score: (r) => r.stickerShare,
+        formatLabel: (v) => `${Math.round(v * 100)}% stickers`,
+        minValue: 0.02,
+      },
+    ];
+
+    for (const spec of superlativeSpecs) {
+      const ranked = eligibleSuper
+        .map((row) => ({ row, val: spec.score(row) }))
+        .filter((item) => item.val >= spec.minValue)
+        .sort(
+          (a, b) =>
+            b.val - a.val ||
+            b.row.msgCount - a.row.msgCount ||
+            a.row.authorId.localeCompare(b.row.authorId)
+        );
+      const winnerEntry = ranked.find(
+        (item) => (awardCounts.get(item.row.authorId) ?? 0) < maxAwardsPerAuthor
+      );
+      if (!winnerEntry) continue;
+      awardCounts.set(
+        winnerEntry.row.authorId,
+        (awardCounts.get(winnerEntry.row.authorId) ?? 0) + 1
+      );
+      superlatives.push({
+        id: spec.id,
+        title: spec.title,
+        tagline: spec.tagline,
+        winner: toAuthor(winnerEntry.row.authorId, winnerEntry.row.msgCount, dynBase),
+        metric_label: spec.formatLabel(winnerEntry.val),
+        metric_value: round2(winnerEntry.val),
+        sample_size: winnerEntry.row.msgCount,
+      });
+    }
+
+    // 7e. Social extras: inseparable_duos, one_sided_crushes, channel_cliques.
+    const mutualPairs: CheckpointMutualPair[] = [];
+    const oneSidedPairs: CheckpointMutualPair[] = [];
+    for (const pair of replyPairsForSocial) {
+      const primaryIsA = pair.aToB >= pair.bToA;
+      const primaryId = primaryIsA ? pair.a : pair.b;
+      const partnerId = primaryIsA ? pair.b : pair.a;
+      const sent = primaryIsA ? pair.aToB : pair.bToA;
+      const received = primaryIsA ? pair.bToA : pair.aToB;
+      const maxDir = Math.max(sent, received);
+      const reciprocity = maxDir > 0 ? round2(Math.min(sent, received) / maxDir) : 0;
+      const entry: CheckpointMutualPair = {
+        primary: toDynAuthor(primaryId),
+        partner: toDynAuthor(partnerId),
+        sent,
+        received,
+        total: pair.total,
+        reciprocity,
+      };
+      if (sent >= 1 && received >= 1 && reciprocity >= 0.4) {
+        mutualPairs.push(entry);
+      } else if (pair.total >= 3 && reciprocity <= 0.25) {
+        oneSidedPairs.push(entry);
+      }
+    }
+    mutualPairs.sort(
+      (a, b) =>
+        b.total - a.total ||
+        b.reciprocity - a.reciprocity ||
+        a.primary.id.localeCompare(b.primary.id)
+    );
+    oneSidedPairs.sort(
+      (a, b) =>
+        b.total - a.total ||
+        a.reciprocity - b.reciprocity ||
+        a.primary.id.localeCompare(b.primary.id)
+    );
+
+    const cliqueRows = db
+      .prepare(
+        `WITH channel_totals AS (
+           SELECT m.channel_id AS channel_id,
+                  COALESCE(NULLIF(MAX(m.channel_name), ''), m.channel_id) AS channel_name,
+                  COUNT(*) AS total_messages
+           FROM ${relationScope.from}
+           ${relationScope.where ? `${relationScope.where} AND` : "WHERE"}
+             m.author_bot = 0
+             AND COALESCE(m.channel_id, '') <> ''
+           GROUP BY m.channel_id
+           ORDER BY total_messages DESC, m.channel_id ASC
+           LIMIT 8
+         ),
+         ranked_authors AS (
+           SELECT m.channel_id AS channel_id,
+                  m.author_id AS author_id,
+                  COUNT(*) AS cnt,
+                  ROW_NUMBER() OVER (
+                    PARTITION BY m.channel_id
+                    ORDER BY COUNT(*) DESC, m.author_id ASC
+                  ) AS rn
+           FROM ${relationScope.from}
+           ${relationScope.where ? `${relationScope.where} AND` : "WHERE"}
+             m.author_bot = 0
+             AND COALESCE(m.author_id, '') <> ''
+             AND m.channel_id IN (SELECT channel_id FROM channel_totals)
+           GROUP BY m.channel_id, m.author_id
+         )
+         SELECT ct.channel_id AS channel_id,
+                ct.channel_name AS channel_name,
+                ct.total_messages AS total_messages,
+                ra.author_id AS author_id,
+                ra.cnt AS cnt
+         FROM channel_totals ct
+         JOIN ranked_authors ra ON ra.channel_id = ct.channel_id AND ra.rn <= 3
+         ORDER BY ct.total_messages DESC, ct.channel_id ASC, ra.rn ASC`
+      )
+      .all(...relationScope.params, ...relationScope.params) as Array<
+      Record<string, unknown>
+    >;
+
+    const cliqueMap = new Map<
+      string,
+      { channel_id: string; channel_name: string; total_messages: number; regulars: CheckpointAuthor[] }
+    >();
+    for (const row of cliqueRows) {
+      const chId = sqlValue(row.channel_id);
+      const aId = sqlValue(row.author_id);
+      const chTotal = asNumber(row.total_messages);
+      const cnt = asNumber(row.cnt);
+      if (!chId || !aId || chTotal <= 0) continue;
+      let clique = cliqueMap.get(chId);
+      if (!clique) {
+        clique = {
+          channel_id: chId,
+          channel_name: sqlValue(row.channel_name) || chId,
+          total_messages: chTotal,
+          regulars: [],
+        };
+        cliqueMap.set(chId, clique);
+      }
+      clique.regulars.push(toAuthor(aId, cnt, chTotal));
+    }
+
+    const channelCliques: CheckpointChannelClique[] = [...cliqueMap.values()].map(
+      (clique) => {
+        const topSum = clique.regulars.reduce((sum, reg) => sum + reg.count, 0);
+        return {
+          channel_id: clique.channel_id,
+          channel_name: clique.channel_name,
+          total_messages: clique.total_messages,
+          regulars: clique.regulars,
+          concentration:
+            clique.total_messages > 0
+              ? Math.min(1, round2(topSum / clique.total_messages))
+              : 0,
+        };
+      }
+    );
+
+    socialExtras = {
+      inseparable_duos: mutualPairs.slice(0, 5),
+      one_sided_crushes: oneSidedPairs.slice(0, 5),
+      channel_cliques: channelCliques,
+    };
+
+    // 7f. Extras: chronotype, chat_dna, cursed_hours, milestones.
+    let peakWindowStart = 0;
+    let peakWindowSum = -1;
+    let quietWindowStart = 0;
+    let quietWindowSum = Number.POSITIVE_INFINITY;
+    for (let h = 0; h < 24; h += 1) {
+      const winSum =
+        hourly24[h] +
+        hourly24[(h + 1) % 24] +
+        hourly24[(h + 2) % 24] +
+        hourly24[(h + 3) % 24];
+      if (winSum > peakWindowSum) {
+        peakWindowSum = winSum;
+        peakWindowStart = h;
+      }
+      if (winSum < quietWindowSum) {
+        quietWindowSum = winSum;
+        quietWindowStart = h;
+      }
+    }
+    const peakMid = (peakWindowStart + 2) % 24;
+    let chronotypeId: CheckpointExtras["chronotype"]["id"] = "daywalker";
+    let chronotypeTitle = "Daywalker";
+    if (peakMid >= 5 && peakMid < 10) {
+      chronotypeId = "dawn-patrol";
+      chronotypeTitle = "Dawn Patrol";
+    } else if (peakMid >= 10 && peakMid < 17) {
+      chronotypeId = "daywalker";
+      chronotypeTitle = "Daywalker";
+    } else if (peakMid >= 17 && peakMid < 21) {
+      chronotypeId = "sunset-crew";
+      chronotypeTitle = "Sunset Crew";
+    } else if (peakMid >= 21 || peakMid < 1) {
+      chronotypeId = "midnight-goblin";
+      chronotypeTitle = "Midnight Goblin";
+    } else {
+      chronotypeId = "vampire-shift";
+      chronotypeTitle = "Vampire Shift";
+    }
+
+    let ghostTownHour = 0;
+    let ghostTownMin = hourly24[0];
+    for (let h = 1; h < 24; h += 1) {
+      if (hourly24[h] < ghostTownMin) {
+        ghostTownMin = hourly24[h];
+        ghostTownHour = h;
+      }
+    }
+
+    const paceRow = db
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM ${filter.from}${filter.where}
+         GROUP BY substr(m.timestamp, 1, 16)
+         ORDER BY cnt DESC
+         LIMIT 1`
+      )
+      .get(...filter.params) as { cnt?: number } | undefined;
+
+    const MILESTONE_THRESHOLDS = [
+      1, 100, 1000, 5000, 10000, 25000, 50000, 100000, 250000, 500000, 1000000,
+    ];
+    const milestones: Array<{
+      threshold: number;
+      message: CheckpointHighlightMessage;
+    }> = [];
+    const firstHighlight = toHighlightMessage(firstRow);
+    const milestoneStmt = db.prepare(
+      `SELECT ${highlightCols}
+       FROM ${filter.from}${filter.where}
+       ORDER BY m.timestamp ASC, m.id ASC
+       LIMIT 1 OFFSET ?`
+    );
+    for (const threshold of MILESTONE_THRESHOLDS) {
+      if (threshold > stats.total) break;
+      if (threshold === 1) {
+        if (firstHighlight) {
+          milestones.push({ threshold, message: firstHighlight });
+        }
+      } else {
+        const mRow = milestoneStmt.get(...filter.params, threshold - 1) as
+          | Record<string, unknown>
+          | undefined;
+        const msg = toHighlightMessage(mRow);
+        if (msg) milestones.push({ threshold, message: msg });
+      }
+    }
+
+    extras = {
+      chronotype: {
+        id: chronotypeId,
+        title: chronotypeTitle,
+        peak_window: `${pad2(peakWindowStart)}:00–${pad2(peakWindowStart + 4)}:00`,
+        hourly_24: hourly24,
+      },
+      chat_dna: {
+        verbosity: clampScore((stats.average_length / 180) * 100),
+        nocturnal: clampScore((stats.night_share / 0.4) * 100),
+        social: clampScore((stats.reply_rate / 0.4) * 100),
+        expressive: clampScore(
+          (stats.reactions / stats.total) * 50 +
+            laughSignature.rate * 150 +
+            capsRate * 100
+        ),
+        multimedia: clampScore(((mediaRate + stats.link_rate) / 0.4) * 100),
+      },
+      cursed_hours: {
+        most_chaotic_minute_pace: asNumber(paceRow?.cnt),
+        ghost_town_hour: ghostTownHour,
+        sleep_window: `${pad2(quietWindowStart)}:00–${pad2(quietWindowStart + 4)}:00`,
+      },
+      milestones,
+    };
+  }
+
   const topAuthorShare = topAuthorsRich[0]?.share ?? 0;
   const result: CheckpointData = {
     year,
@@ -3071,6 +4624,12 @@ export function queryCheckpoint(
       last: toHighlightMessage(lastRow),
     },
     archetype: classifyCheckpointArchetype(stats, codeRate, topAuthorShare),
+    superlatives,
+    dynamics,
+    time_records: timeRecords,
+    content_gems: contentGems,
+    social_extras: socialExtras,
+    extras,
   };
 
   lruSet(checkpointCache, cacheKey, result);

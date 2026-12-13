@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
 import type { KeyboardEvent, RefObject } from "react";
 import { ChevronDown } from "lucide-react";
 import Avatar from "./Avatar";
@@ -23,7 +23,7 @@ interface SelectMenuProps {
  * dark menu. Keeping the options as buttons (rather than a native select)
  * lets the menu use the portal material in every browser.
  */
-export default function SelectMenu({
+function SelectMenu({
   id,
   label,
   value,
@@ -48,11 +48,19 @@ export default function SelectMenu({
     timer: null,
   });
   const listId = `${id}-options`;
-  optionRefs.current.length = options.length;
+  optionRefs.current.length = open ? options.length : 0;
 
   const selected = options.find((option) => option.value === value);
   const labelText = selected ? selected.label : value || placeholder;
   const showPlaceholder = !selected && !value;
+
+  useEffect(() => {
+    return () => {
+      if (typeaheadRef.current.timer !== null) {
+        window.clearTimeout(typeaheadRef.current.timer);
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (!open) return undefined;
@@ -205,32 +213,36 @@ export default function SelectMenu({
           ref={menuRef}
           onKeyDown={onMenuKeyDown}
         >
-          {options.length ? (
-            options.map((option, index) => (
-              <button
-                key={option.value}
-                type="button"
-                role="option"
-                aria-selected={option.value === value}
-                className="picker-option"
-                tabIndex={-1}
-                ref={(node) => {
-                  optionRefs.current[index] = node;
-                }}
-                onClick={() => choose(option)}
-              >
-                <span className="picker-option-value">
-                  {option.avatar ? <Avatar {...option.avatar} /> : null}
-                  <span>{option.label}</span>
-                </span>
-              </button>
-            ))
-          ) : (
-            <span className="picker-empty">No options</span>
-          )}
+          {open ? (
+            options.length ? (
+              options.map((option, index) => (
+                <button
+                  key={option.value}
+                  type="button"
+                  role="option"
+                  aria-selected={option.value === value}
+                  className="picker-option"
+                  tabIndex={-1}
+                  ref={(node) => {
+                    optionRefs.current[index] = node;
+                  }}
+                  onClick={() => choose(option)}
+                >
+                  <span className="picker-option-value">
+                    {option.avatar ? <Avatar {...option.avatar} /> : null}
+                    <span>{option.label}</span>
+                  </span>
+                </button>
+              ))
+            ) : (
+              <span className="picker-empty">No options</span>
+            )
+          ) : null}
         </div>
       </div>
       {hint ? <span className="field-hint">{hint}</span> : null}
     </div>
   );
 }
+
+export default memo(SelectMenu);

@@ -164,7 +164,7 @@ class LiveStatus {
 export class Launcher {
   private settings: TuiSettings = { ...DEFAULTS };
   private readonly status = new LiveStatus();
-  private tokenValue: string | null = null;
+  #tokenValue: string | null = null;
   private account: { id?: string; username?: string } | null = null;
 
   private async loadSettings(): Promise<void> {
@@ -253,7 +253,7 @@ export class Launcher {
         envToken = "";
         continue;
       }
-      this.tokenValue = token;
+      this.#tokenValue = token;
       this.account = account;
       if (account) {
         console.log(
@@ -276,11 +276,11 @@ export class Launcher {
   }
 
   private async token(): Promise<string> {
-    if (!this.tokenValue && !(await this.signIn())) {
+    if (!this.#tokenValue && !(await this.signIn())) {
       throw new Error("no token provided");
     }
-    if (!this.tokenValue) throw new Error("no token provided");
-    return this.tokenValue;
+    if (!this.#tokenValue) throw new Error("no token provided");
+    return this.#tokenValue;
   }
 
   header(subtitle = ""): void {
@@ -453,10 +453,15 @@ export class Launcher {
       }
       loId = settings.since
         ? snowflakeAt(parseDate(settings.since))
-        : BigInt(info.firstId ?? "0");
+        : info.firstId
+          ? BigInt(info.firstId)
+          : BigInt(settings.channel);
       hiId = settings.until
         ? snowflakeAt(parseDate(settings.until))
         : snowflakeAt(new Date());
+      if (hiId <= loId) {
+        throw new Error("--until must be later than --since");
+      }
     } catch (err) {
       console.log(
         `  ${RED}${err instanceof Error ? err.message : err}${RESET}`
