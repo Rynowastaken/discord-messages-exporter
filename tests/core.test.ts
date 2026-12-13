@@ -468,3 +468,105 @@ describe("crawler modes", () => {
     }
   });
 });
+
+describe("crawler watchdog", () => {
+  test("detects progress stall, nudges waiters, and still completes cleanly", async () => {
+    const workdir = await tempDir();
+    const out = join(workdir, "out.json");
+    let nudgeCalls = 0;
+    let fetchCalls = 0;
+    const stallEvents: Array<{
+      channelId: string;
+      stalledMs: number;
+      pages: number;
+      rangesDone: number;
+      rangesTotal: number;
+      hasDiagnostics: boolean;
+    }> = [];
+
+    const stallingClient = {
+      rateLimited: 0,
+      requests: 0,
+      getRateLimitDiagnostics() {
+        return {
+          currentRate: 6,
+          globalWaitMs: 0,
+          limiterWaitMs: 0,
+          totalInFlight: 1,
+          totalWaiters: 0,
+          requests: this.requests,
+          rateLimited: this.rateLimited,
+        };
+      },
+      nudgeWaiters() {
+        nudgeCalls += 1;
+      },
+      async messagesBefore(): Promise<DiscordMessage[]> {
+        fetchCalls += 1;
+        if (fetchCalls === 1) {
+          await new Promise((resolve) => setTimeout(resolve, 180));
+        }
+        this.requests += 1;
+        return [
+          {
+            id: "20",
+            channel_id: "c-stall",
+            timestamp: "t20",
+            author: { id: "a", username: "a" },
+            content: "recovered",
+            attachments: [],
+          },
+        ] as unknown as DiscordMessage[];
+      },
+    };
+
+    try {
+      const crawler = new Crawler(
+        {
+          channelId: "c-stall",
+          authorId: null,
+          loId: 0n,
+          hiId: 100n,
+          workdir,
+          outPath: out,
+          ranges: 1,
+          workers: 1,
+        },
+        stallingClient as unknown as DiscordClient,
+        {
+          progressInterval: 0.05,
+          stallThresholdMs: 50,
+          onStall: (info) => {
+            stallEvents.push({
+              channelId: info.channelId,
+              stalledMs: info.stalledMs,
+              pages: info.pages,
+              rangesDone: info.rangesDone,
+              rangesTotal: info.rangesTotal,
+              hasDiagnostics: info.diagnostics !== null,
+            });
+          },
+        }
+      );
+
+      const report = await crawler.run();
+      assert.equal(report.stats.errors.length, 0);
+      assert.equal(report.stats.rangesDone, 1);
+      assert.ok(report.assembly);
+      assert.equal(report.assembly.total, 1);
+      assert.ok(
+        stallEvents.length >= 1,
+        `expected watchdog to fire at least once, got ${stallEvents.length}`
+      );
+      assert.equal(stallEvents[0].channelId, "c-stall");
+      assert.ok(stallEvents[0].stalledMs >= 45);
+      assert.equal(stallEvents[0].hasDiagnostics, true);
+      assert.ok(
+        nudgeCalls >= 1,
+        `expected nudgeWaiters() to be called, got ${nudgeCalls}`
+      );
+    } finally {
+      await rm(workdir, { recursive: true, force: true });
+    }
+  });
+});

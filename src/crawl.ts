@@ -21,6 +21,7 @@ import {
   DiscordClient,
   DiscordError,
   type DiscordMessage,
+  type RateLimitDiagnostics,
 } from "./api.js";
 import {
   AssemblyError,
@@ -37,8 +38,29 @@ import {
 import type { ExportMode } from "./types.js";
 
 const PAGE_FLUSH_BATCH_SIZE = 1000;
+const DEFAULT_STALL_THRESHOLD_MS = 30_000;
+const STALL_WARN_INTERVAL_MS = 15_000;
 
 export type ProgressCallback = (stats: CrawlStats) => void;
+
+export interface CrawlerStallInfo {
+  channelId: string;
+  stalledMs: number;
+  pages: number;
+  rangesDone: number;
+  rangesTotal: number;
+  diagnostics: RateLimitDiagnostics | null;
+}
+
+export type StallCallback = (info: CrawlerStallInfo) => void;
+
+export interface CrawlerOptions {
+  progress?: ProgressCallback;
+  progressInterval?: number;
+  stopSignal?: StopSignal;
+  stallThresholdMs?: number;
+  onStall?: StallCallback;
+}
 
 export interface CrawlConfig {
   channelId: string;
@@ -117,6 +139,8 @@ export class Crawler {
   readonly client: DiscordClient;
   private readonly progress?: ProgressCallback;
   private readonly progressInterval: number;
+  private readonly stallThresholdMs?: number;
+  private readonly onStall?: StallCallback;
   readonly stopSignal: StopSignal;
   private readonly fatalController = new AbortController();
   private readonly runSignal: AbortSignal;
@@ -131,16 +155,14 @@ export class Crawler {
   constructor(
     config: CrawlConfig,
     client: DiscordClient,
-    options: {
-      progress?: ProgressCallback;
-      progressInterval?: number;
-      stopSignal?: StopSignal;
-    } = {}
+    options: CrawlerOptions = {}
   ) {
     this.config = config;
     this.client = client;
     this.progress = options.progress;
     this.progressInterval = options.progressInterval ?? 10;
+    this.stallThresholdMs = options.stallThresholdMs;
+    this.onStall = options.onStall;
     this.stopSignal = options.stopSignal ?? new StopSignal();
     this.runSignal = AbortSignal.any([
       this.stopSignal.signal,
@@ -456,12 +478,80 @@ export class Crawler {
     let finished = false;
     const progressTask = (async () => {
       let lastTick = performance.now();
+      let lastProgressAt = lastTick;
+      let lastPages = this.stats.pages;
+      let lastRangesDone = this.completedRanges.size;
+      let lastWarnAt = 0;
+      const pollMs = Math.max(
+        10,
+        Math.min(
+          100,
+          this.stallThresholdMs !== undefined
+            ? Math.floor(this.stallThresholdMs / 4)
+            : 100
+        )
+      );
+
       while (!finished) {
-        await new Promise((resolve) => setTimeout(resolve, 100));
+        await new Promise((resolve) => setTimeout(resolve, pollMs));
         if (finished) break;
-        if (performance.now() - lastTick >= this.progressInterval * 1000) {
-          lastTick = performance.now();
+        const now = performance.now();
+        if (now - lastTick >= this.progressInterval * 1000) {
+          lastTick = now;
           this.tick(started);
+        }
+
+        const currentRangesDone = this.completedRanges.size;
+        if (
+          this.stats.pages !== lastPages ||
+          currentRangesDone !== lastRangesDone
+        ) {
+          lastPages = this.stats.pages;
+          lastRangesDone = currentRangesDone;
+          lastProgressAt = now;
+          continue;
+        }
+
+        const diag =
+          typeof this.client.getRateLimitDiagnostics === "function"
+            ? this.client.getRateLimitDiagnostics()
+            : null;
+        const threshold =
+          this.stallThresholdMs !== undefined
+            ? this.stallThresholdMs
+            : Math.max(
+                DEFAULT_STALL_THRESHOLD_MS,
+                (diag ? Math.max(diag.globalWaitMs, diag.limiterWaitMs) : 0) +
+                  10_000
+              );
+        const warnInterval =
+          this.stallThresholdMs !== undefined
+            ? Math.min(STALL_WARN_INTERVAL_MS, Math.max(20, this.stallThresholdMs))
+            : STALL_WARN_INTERVAL_MS;
+        const stalledMs = now - lastProgressAt;
+        if (stalledMs >= threshold && now - lastWarnAt >= warnInterval) {
+          lastWarnAt = now;
+          if (typeof this.client.nudgeWaiters === "function") {
+            this.client.nudgeWaiters();
+          }
+          const info: CrawlerStallInfo = {
+            channelId: this.config.channelId,
+            stalledMs,
+            pages: this.stats.pages,
+            rangesDone: currentRangesDone,
+            rangesTotal: this.stats.rangesTotal,
+            diagnostics: diag,
+          };
+          if (this.onStall) {
+            this.onStall(info);
+          } else {
+            const diagText = diag
+              ? `rate=${diag.currentRate.toFixed(2)} globalWaitMs=${Math.round(diag.globalWaitMs)} limiterWaitMs=${Math.round(diag.limiterWaitMs)} inFlight=${diag.totalInFlight} waiters=${diag.totalWaiters}`
+              : "no-diagnostics";
+            console.warn(
+              `[crawler] progress stall detected on channel ${info.channelId} (${Math.round(stalledMs)}ms): pages=${info.pages} ranges=${info.rangesDone}/${info.rangesTotal} ${diagText}`
+            );
+          }
         }
       }
     })();
@@ -475,9 +565,10 @@ export class Crawler {
       await Promise.all(workers);
     } catch (err) {
       workerFailure = err;
+    } finally {
+      finished = true;
+      await progressTask;
     }
-    finished = true;
-    await progressTask;
     if (workerFailure) throw workerFailure;
     this.tick(started);
 
