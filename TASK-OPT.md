@@ -39,3 +39,7 @@ More directions (pick best, brainstorm more of your own, ranked fun-per-cost):
 - Focus-author deep dive: percentile ranks across every metric, personal records, signature hours, top partners, vocabulary fingerprint vs server average.
 Also fix: GET /api/exports/:id (detail+facets) was 614ms baseline and 696ms after round 1 on 648k export — profile queryFacets, cache/index it down.
 Output same format: 檔案：path complete blocks + summary + future ideas ranked + 需要實際跑起來確認的地方. Use subagents.
+
+## Round 3: adaptive limiter FAILED live — fix stall cascade
+Live test job 27fd8aac7086 (server mode 51 channels rate10 workers8): partial, 42/51 channels failed, 422s, 1284 pages, rate_limited=5, errors=20, 3.04pps. Stalls: pages frozen 530 t106-242s, bursts then frozen 1284 t315-end, channels mass-failed "1 range(s) failed" incl ranges_done=0/pages=0 channels. Baseline fixed rate10 completed 661329 msgs 146 hits 4.61pps.
+Diagnose root cause in src/api.ts adaptive limiter (global cooldown deadlock? cooldown never released / retry budget / cold-start probe serialization / bucket remaining=0 wait with reset misparse / AIMD floor). Fix so: no stall > Retry-After+small epsilon, 429 never fails a range/channel by itself, cooldown release guaranteed (finally/timer), progress watchdog. Add regression tests simulating global 429 + bucket exhaustion + many workers/channels. Target complete export, rate_limited <<146, pps >=4.3.
