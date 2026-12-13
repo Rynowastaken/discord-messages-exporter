@@ -1136,7 +1136,7 @@ describe("browse API", () => {
     const exportId = importedBody.export.id;
 
     try {
-      let firstBody: {
+      type ExportDetailBody = {
         export: { id: string; status: string };
         facets: {
           authors: Array<{ id: string; name: string; count: number }>;
@@ -1144,20 +1144,22 @@ describe("browse API", () => {
           first_timestamp: string | null;
           last_timestamp: string | null;
         } | null;
-      } | null = null;
+      };
+      let firstBody: ExportDetailBody | null = null;
       for (let i = 0; i < 60; i += 1) {
         const res = await fetch(
           `${base}/api/exports/${encodeURIComponent(exportId)}`
         );
         assert.equal(res.status, 200);
-        const body = (await res.json()) as typeof firstBody;
+        const body = (await res.json()) as ExportDetailBody;
         if (body?.export.status === "ready") {
           firstBody = body;
           break;
         }
         await new Promise((resolve) => setTimeout(resolve, 25));
       }
-      assert.ok(firstBody?.facets, "expected ready facets on GET /api/exports/:id");
+      assert.ok(firstBody, "expected ready export on GET /api/exports/:id");
+      assert.ok(firstBody.facets, "expected ready facets on GET /api/exports/:id");
       assert.equal(firstBody.facets.authors.length, 2);
       assert.equal(firstBody.facets.channels.length, 2);
       assert.equal(firstBody.facets.first_timestamp, "2026-04-01T10:00:00Z");
@@ -1169,7 +1171,7 @@ describe("browse API", () => {
         `${base}/api/exports/${encodeURIComponent(exportId)}`
       );
       assert.equal(coldRes.status, 200);
-      const coldBody = (await coldRes.json()) as typeof firstBody;
+      const coldBody = (await coldRes.json()) as ExportDetailBody;
       assert.deepEqual(coldBody?.facets, firstBody.facets);
     } finally {
       await fetch(`${base}/api/exports/${encodeURIComponent(exportId)}`, {

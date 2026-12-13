@@ -3430,9 +3430,9 @@ const WEEKDAY_LABELS = [
 ] as const;
 
 const MORNING_GREETING_RE =
-  /(?:^|\s)(?:good\s+morning|gm|morning)(?:[\s!.,~?]*$)|早安|早上好|おはよう/i;
+  /\bgood\s+morning\b|^(?:gm|morning)\b|(?:^|\s)(?:gm|morning)[\s!.,~?]*$|早安|早上好|おはよう/i;
 const NIGHT_GREETING_RE =
-  /(?:^|\s)(?:good\s+night|goodnight|gn|nighty)(?:[\s!.,~?]*$)|晚安|おやすみ/i;
+  /\b(?:good\s+night|goodnight|nighty)\b|^gn\b|(?:^|\s)gn[\s!.,~?]*$|晚安|おやすみ/i;
 const GENERIC_JOKE_EXCLUDES = new Set([
   "good morning",
   "good night",
