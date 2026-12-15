@@ -43,3 +43,11 @@ Output same format: 檔案：path complete blocks + summary + future ideas ranke
 ## Round 3: adaptive limiter FAILED live — fix stall cascade
 Live test job 27fd8aac7086 (server mode 51 channels rate10 workers8): partial, 42/51 channels failed, 422s, 1284 pages, rate_limited=5, errors=20, 3.04pps. Stalls: pages frozen 530 t106-242s, bursts then frozen 1284 t315-end, channels mass-failed "1 range(s) failed" incl ranges_done=0/pages=0 channels. Baseline fixed rate10 completed 661329 msgs 146 hits 4.61pps.
 Diagnose root cause in src/api.ts adaptive limiter (global cooldown deadlock? cooldown never released / retry budget / cold-start probe serialization / bucket remaining=0 wait with reset misparse / AIMD floor). Fix so: no stall > Retry-After+small epsilon, 429 never fails a range/channel by itself, cooldown release guaranteed (finally/timer), progress watchdog. Add regression tests simulating global 429 + bucket exhaustion + many workers/channels. Target complete export, rate_limited <<146, pps >=4.3.
+
+## Round 4: hit rate limits far less (2026-12-15)
+Live evidence: baseline rate 10/8 workers = 146 HTTP 429 in 30.8 min; Round 2 adaptive = 5 hits but stalls (fixed Round 3, unproven live). Account received platform-manipulation enforcement, so NO live user-token test and NO evasion/fingerprint spoofing/stealth. Goal: respectful pacing that rarely triggers 429 at all.
+- Learn per-route bucket limits from response headers (X-RateLimit-*) and stay under them proactively, not reactively.
+- Conservative cold start, slow ramp-up only after sustained success, fast multiplicative backoff on 429/403, long global cooldown honoring Retry-After.
+- Cap concurrency adaptively; fewer workers when limits are tight; jitter to avoid synchronized bursts.
+- Prefer lower default rate with near-zero 429 over max pages/s; report expected tradeoff (pps vs hits).
+- Mocked tests simulating bucket headers + 429s proving near-zero hits and no stalls > Retry-After+epsilon; typecheck + full tests must pass.
