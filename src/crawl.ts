@@ -18,6 +18,8 @@ import {
 } from "node:fs/promises";
 import { join } from "node:path";
 import {
+  DEFAULT_RATE,
+  DEFAULT_WORKERS,
   DiscordClient,
   DiscordError,
   type DiscordMessage,
@@ -546,7 +548,7 @@ export class Crawler {
             this.onStall(info);
           } else {
             const diagText = diag
-              ? `rate=${diag.currentRate.toFixed(2)} globalWaitMs=${Math.round(diag.globalWaitMs)} limiterWaitMs=${Math.round(diag.limiterWaitMs)} inFlight=${diag.totalInFlight} waiters=${diag.totalWaiters}`
+              ? `rate=${diag.currentRate.toFixed(2)} globalWaitMs=${Math.round(diag.globalWaitMs)} limiterWaitMs=${Math.round(diag.limiterWaitMs)} inFlight=${diag.totalInFlight} waiters=${diag.totalWaiters}${diag.concurrencyLimit !== undefined ? ` conc=${diag.concurrencyInFlight ?? 0}/${diag.concurrencyLimit}` : ""}`
               : "no-diagnostics";
             console.warn(
               `[crawler] progress stall detected on channel ${info.channelId} (${Math.round(stalledMs)}ms): pages=${info.pages} ranges=${info.rangesDone}/${info.rangesTotal} ${diagText}`
@@ -556,8 +558,12 @@ export class Crawler {
       }
     })();
 
+    const workerCount = Math.min(
+      Math.max(1, this.config.workers ?? DEFAULT_WORKERS),
+      Math.max(1, queue.length)
+    );
     const workers = Array.from(
-      { length: Math.max(1, this.config.workers ?? 8) },
+      { length: workerCount },
       () => this.worker(queue, nextItem)
     );
     let workerFailure: unknown = null;
@@ -615,8 +621,8 @@ export class Crawler {
         : "Attachment records were excluded from this export.",
       crawl: {
         ranges: this.config.ranges ?? 140,
-        workers: this.config.workers ?? 8,
-        pace_requests_per_second: this.config.rate ?? 6,
+        workers: this.config.workers ?? DEFAULT_WORKERS,
+        pace_requests_per_second: this.config.rate ?? DEFAULT_RATE,
         pages: this.stats.pages,
         messages_scanned: this.stats.messagesScanned,
         messages_matched: this.stats.messagesMatched,

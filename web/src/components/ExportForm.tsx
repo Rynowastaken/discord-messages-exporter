@@ -51,8 +51,8 @@ const DEFAULTS: Fields = {
   since: "",
   until: "",
   ranges: 140,
-  workers: 8,
-  rate: 6,
+  workers: 4,
+  rate: 3,
   include_attachments: true,
   download_attachments: false,
   check_total: true,
@@ -93,8 +93,8 @@ function loadFields(): Fields {
       since: typeof saved.since === "string" ? saved.since : "",
       until: typeof saved.until === "string" ? saved.until : "",
       ranges: clampNumber(saved.ranges, 140, 1, 1000),
-      workers: clampNumber(saved.workers, 8, 1, 32),
-      rate: clampNumber(saved.rate, 6, 0.5, 10),
+      workers: clampNumber(saved.workers, 4, 1, 32),
+      rate: clampNumber(saved.rate, 3, 0.5, 10),
       include_attachments: saved.include_attachments !== false,
       download_attachments:
         saved.download_attachments === true &&

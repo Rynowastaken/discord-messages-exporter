@@ -444,8 +444,8 @@ export class Job {
       since: text(payload.since),
       until: text(payload.until),
       ranges: asInt(payload.ranges, 140, 1, 1000),
-      workers: asInt(payload.workers, 8, 1, 32),
-      rate: asFloat(payload.rate, 6.0, 0.5, 10.0),
+      workers: asInt(payload.workers, 4, 1, 32),
+      rate: asFloat(payload.rate, 3.0, 0.5, 10.0),
       include_attachments: Boolean(payload.include_attachments ?? true),
       download_attachments: Boolean(payload.download_attachments ?? false),
       check_total: Boolean(payload.check_total ?? false),
@@ -2081,7 +2081,7 @@ async function handleBrowse(
     return;
   }
   try {
-    const client = createClient(token, { rate: 4.0, isBot });
+    const client = createClient(token, { rate: 3.0, isBot });
     if (kind === "guilds") {
       const rows = (await client.userGuilds())
         .filter((guild) => guild.id)

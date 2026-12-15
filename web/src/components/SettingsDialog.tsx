@@ -689,8 +689,10 @@ export default function SettingsDialog({
           </div>
           <p className="settings-hint">
             Ranges split the ID window; workers fetch them in parallel.
-            Discord&apos;s practical ceiling is about 8–10 requests per second.
-            In whole-server mode, ranges apply to each channel.
+            A conservative pace (2–4 req/s) avoids Discord rate limits; the
+            client also learns per-route bucket limits and slows down
+            automatically under pressure. In whole-server mode, ranges apply
+            to each channel.
           </p>
         </section>
         </div>

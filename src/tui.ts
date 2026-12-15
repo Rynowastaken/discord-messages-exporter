@@ -12,7 +12,7 @@ import { dirname, resolve } from "node:path";
 import { createInterface } from "node:readline/promises";
 import { realpathSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { DiscordClient, DiscordError } from "./api.js";
+import { DEFAULT_RATE, DEFAULT_WORKERS, DiscordClient, DiscordError } from "./api.js";
 import {
   Crawler,
   type CrawlConfig,
@@ -70,8 +70,8 @@ const DEFAULTS: TuiSettings = {
   out: "",
   work: "",
   ranges: 140,
-  workers: 8,
-  rate: 6,
+  workers: DEFAULT_WORKERS,
+  rate: DEFAULT_RATE,
 };
 
 function clear(): void {

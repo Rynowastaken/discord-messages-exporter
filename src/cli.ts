@@ -8,7 +8,7 @@ import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { DiscordClient, DiscordError } from "./api.js";
+import { DEFAULT_RATE, DEFAULT_WORKERS, DiscordClient, DiscordError } from "./api.js";
 import {
   Crawler,
   type CrawlConfig,
@@ -296,7 +296,7 @@ Common options:
   --guild <id>       guild id (looked up from the channel if omitted)
   --token <token>    token (default: $DISCORD_TOKEN)
   --bot              token is a bot token
-  --rate <n>         requests per second, all workers combined (default 6)
+  --rate <n>         requests per second, all workers combined (default 3)
   --timeout <n>      per-request timeout in seconds (default 45)
 
 Export options:
@@ -305,7 +305,7 @@ Export options:
   --out <path>       output JSON path
   --work <dir>       working directory for resumable state
   --ranges <n>       id ranges to split the scan into (default 140)
-  --workers <n>      concurrent fetchers (default 8)
+  --workers <n>      concurrent fetchers (default 4)
   --no-attachments   omit attachment metadata entirely
   --download-attachments  copy attachment files next to the crawl work dir
   --check-total      compare the exported count with search
@@ -370,7 +370,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       guild: values.guild,
       token: values.token,
       bot: Boolean(values.bot),
-      rate: numberOption(values.rate, 6, "--rate"),
+      rate: numberOption(values.rate, DEFAULT_RATE, "--rate"),
       timeout: numberOption(values.timeout, 45, "--timeout"),
     };
     if (command === "info") {
@@ -383,7 +383,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       out: values.out,
       work: values.work,
       ranges: numberOption(values.ranges, 140, "--ranges"),
-      workers: numberOption(values.workers, 8, "--workers"),
+      workers: numberOption(values.workers, DEFAULT_WORKERS, "--workers"),
       noAttachments: Boolean(values["no-attachments"]),
       downloadAttachments: Boolean(values["download-attachments"]),
       checkTotal: Boolean(values["check-total"]),

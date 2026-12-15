@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
+  AdaptiveConcurrencyController,
   classifyRateLimitScope,
+  DEFAULT_RATE,
+  DEFAULT_WORKERS,
   DiscordClient,
   parseRetryAfterHeader,
   RateLimiter,
@@ -376,10 +379,15 @@ test("AIMD multiplicative decrease, wave debouncing, additive recovery, and Disc
   }
   assert.equal(limiter.currentRate, 1.0);
 
-  // Soft start on DiscordClient: 6 < rate <= 50 starts at 6; <=6 and >50 start at rate.
-  assert.equal(new DiscordClient("tok", { rate: 10 }).currentRate, 6);
-  assert.equal(new DiscordClient("tok", { rate: 50 }).currentRate, 6);
-  assert.equal(new DiscordClient("tok", { rate: 4 }).currentRate, 4);
+  // Round 4 conservative cold start on DiscordClient: <=50 starts at min(rate, 1.5); >50 starts at rate.
+  assert.equal(DEFAULT_RATE, 3);
+  assert.equal(DEFAULT_WORKERS, 4);
+  assert.equal(new DiscordClient("tok").currentRate, 1.5);
+  assert.equal(new DiscordClient("tok").currentConcurrency, 2);
+  assert.equal(new DiscordClient("tok", { rate: 10 }).currentRate, 1.5);
+  assert.equal(new DiscordClient("tok", { rate: 50 }).currentRate, 1.5);
+  assert.equal(new DiscordClient("tok", { rate: 4 }).currentRate, 1.5);
+  assert.equal(new DiscordClient("tok", { rate: 1 }).currentRate, 1);
   assert.equal(new DiscordClient("tok", { rate: 10000 }).currentRate, 10000);
   assert.equal(new DiscordClient("tok", { rate: 10, initialRate: 8 }).currentRate, 8);
 });
@@ -1085,6 +1093,611 @@ test("51-channel 8-worker server simulation with global 429s and bucket exhausti
       maxGapMs < 1500,
       `expected no stall > Retry-After + small epsilon (<1500ms), got ${Math.round(maxGapMs)}ms`
     );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Round 4: header-learned per-route pacing stays under strict bucket limit across 8 concurrent workers with zero 429s", async () => {
+  const originalFetch = globalThis.fetch;
+  const windowMs = 120;
+  const bucketLimit = 3;
+  let windowResetAt = 0;
+  let windowUsed = 0;
+  let maxUsedInWindow = 0;
+  let totalFetches = 0;
+
+  try {
+    globalThis.fetch = (async () => {
+      totalFetches += 1;
+      const now = performance.now();
+      if (now >= windowResetAt) {
+        windowResetAt = now + windowMs;
+        windowUsed = 0;
+      }
+      if (windowUsed >= bucketLimit) {
+        const retrySec = Math.max(0.02, (windowResetAt - now) / 1000);
+        return new Response(
+          JSON.stringify({ retry_after: retrySec, global: false }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-RateLimit-Bucket": "strict-ch-1",
+              "X-RateLimit-Scope": "user",
+              "X-RateLimit-Limit": String(bucketLimit),
+              "X-RateLimit-Remaining": "0",
+              "X-RateLimit-Reset-After": retrySec.toFixed(3),
+            },
+          }
+        );
+      }
+      windowUsed += 1;
+      if (windowUsed > maxUsedInWindow) maxUsedInWindow = windowUsed;
+      const remaining = bucketLimit - windowUsed;
+      const resetAfterSec = Math.max(0.01, (windowResetAt - now) / 1000);
+      return new Response(JSON.stringify([{ id: String(totalFetches) }]), {
+        status: 200,
+        headers: {
+          "Content-Type": "application/json",
+          "X-RateLimit-Bucket": "strict-ch-1",
+          "X-RateLimit-Limit": String(bucketLimit),
+          "X-RateLimit-Remaining": String(remaining),
+          "X-RateLimit-Reset-After": resetAfterSec.toFixed(3),
+        },
+      });
+    }) as typeof globalThis.fetch;
+
+    const client = new DiscordClient("test-token", {
+      rate: 10000,
+      maxConcurrency: 8,
+      initialConcurrency: 8,
+    });
+    let cursor = 0;
+    const totalPages = 18;
+    await Promise.all(
+      Array.from({ length: 8 }, async () => {
+        for (;;) {
+          const idx = cursor;
+          cursor += 1;
+          if (idx >= totalPages) return;
+          await client.messagesBefore("9100", String(idx + 1));
+        }
+      })
+    );
+
+    const diag = client.getRateLimitDiagnostics();
+    assert.equal(client.requests, totalPages);
+    assert.equal(client.rateLimited, 0, `expected zero 429s via proactive learned pacing, got ${client.rateLimited}`);
+    assert.ok(maxUsedInWindow <= bucketLimit);
+    assert.ok((diag.learnedBuckets ?? 0) >= 1, "expected at least one learned bucket");
+    assert.equal(diag.totalInFlight, 0);
+    assert.equal(diag.totalWaiters, 0);
+    assert.equal(diag.concurrencyInFlight, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Round 4: conservative cold start ramps up slowly only after sustained successes and resets streak on 429", async () => {
+  const originalFetch = globalThis.fetch;
+  let calls = 0;
+  try {
+    globalThis.fetch = (async () => {
+      calls += 1;
+      if (calls === 42) {
+        return new Response(
+          JSON.stringify({ retry_after: 0.02, global: false }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-RateLimit-Bucket": "ramp-bucket",
+              "X-RateLimit-Scope": "user",
+            },
+          }
+        );
+      }
+      return new Response("[]", { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    // Use high initial/ceiling scale with default Round 4 recoveryStreak=40 and additiveIncrease=0.1
+    // to keep test fast while verifying exact streak & step semantics.
+    const client = new DiscordClient("test-token", {
+      rate: 100,
+      initialRate: 80,
+      minRate: 10,
+    });
+    assert.equal(client.currentRate, 80);
+
+    // 39 consecutive successes must NOT ramp up yet.
+    for (let i = 0; i < 39; i += 1) {
+      await client.messagesBefore("9200", String(i + 1));
+    }
+    assert.equal(client.currentRate, 80);
+
+    // 40th consecutive success adds +0.1 (slow ramp-up).
+    await client.messagesBefore("9200", "40");
+    assert.ok(
+      Math.abs(client.currentRate - 80.1) < 1e-9,
+      `expected slow +0.1 step to 80.1, got ${client.currentRate}`
+    );
+
+    // 1 success, then a 429 on call 42 -> multiplicative halving (80.1 * 0.5 = 40.05) and streak reset.
+    await client.messagesBefore("9200", "41");
+    await client.messagesBefore("9200", "42");
+    assert.ok(
+      Math.abs(client.currentRate - 40.05) < 1e-9,
+      `expected fast 0.5x backoff to 40.05, got ${client.currentRate}`
+    );
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Round 4: fast multiplicative backoff on 429 & transient non-JSON 403, plus global cooldown honoring numeric and HTTP-date Retry-After", async () => {
+  const originalFetch = globalThis.fetch;
+  try {
+    // Part A: Fast multiplicative backoff on 429 and transient non-JSON 403, while JSON 403 leaves pacing untouched.
+    let phase = "429";
+    let stepCalls = 0;
+    globalThis.fetch = (async () => {
+      stepCalls += 1;
+      if (phase === "429" && stepCalls === 1) {
+        return new Response(
+          JSON.stringify({ retry_after: 0.03, global: false }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-RateLimit-Bucket": "backoff-bucket",
+              "X-RateLimit-Scope": "user",
+            },
+          }
+        );
+      }
+      if (phase === "html403" && stepCalls === 1) {
+        return new Response("<html><body>Cloudflare WAF</body></html>", {
+          status: 403,
+          headers: {
+            "Content-Type": "text/html",
+            "Retry-After": "0.1",
+          },
+        });
+      }
+      if (phase === "json403") {
+        return new Response(
+          JSON.stringify({ code: 50001, message: "Missing Access" }),
+          {
+            status: 403,
+            headers: { "Content-Type": "application/json" },
+          }
+        );
+      }
+      return new Response('[{"id":"ok"}]', { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    const client = new DiscordClient("test-token", {
+      rate: 200,
+      initialRate: 200,
+      minRate: 1,
+      maxConcurrency: 4,
+      initialConcurrency: 4,
+    });
+    await client.messagesBefore("9300");
+    assert.equal(client.currentRate, 100, "expected 0.5x multiplicative drop on 429");
+    assert.equal(client.currentConcurrency, 2, "expected concurrency halved on bucket 429");
+
+    // Wait past debounce window? Actually global/transient_403 debounce in RateLimiter is >=1000ms.
+    // Verify transient non-JSON 403 collapses concurrency to 1 immediately and retries cleanly.
+    phase = "html403";
+    stepCalls = 0;
+    await client.messagesBefore("9301");
+    assert.equal(
+      client.currentConcurrency,
+      1,
+      "expected transient non-JSON 403 to collapse concurrency to 1"
+    );
+
+    const rateBeforeJson403 = client.currentRate;
+    const concBeforeJson403 = client.currentConcurrency;
+    phase = "json403";
+    stepCalls = 0;
+    await assert.rejects(client.messagesBefore("9302"), /HTTP 403/);
+    assert.equal(client.currentRate, rateBeforeJson403);
+    assert.equal(client.currentConcurrency, concBeforeJson403);
+
+    // Part B: Numeric Retry-After header on global 429 (without JSON retry_after).
+    let triggerCalls = 0;
+    let global429At = 0;
+    let notify429!: () => void;
+    const hit429 = new Promise<void>((resolve) => {
+      notify429 = resolve;
+    });
+    const peerTimes: number[] = [];
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname.includes("/channels/9310/")) {
+        triggerCalls += 1;
+        if (triggerCalls === 1) {
+          global429At = performance.now();
+          setTimeout(notify429, 10);
+          return new Response("{}", {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-RateLimit-Global": "true",
+              "Retry-After": "0.2",
+            },
+          });
+        }
+        return new Response("[]", { status: 200 });
+      }
+      peerTimes.push(performance.now());
+      return new Response("[]", { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    const numClient = new DiscordClient("test-token", { rate: 10000 });
+    const pTrigger = numClient.messagesBefore("9310");
+    await hit429;
+    await Promise.all([
+      pTrigger,
+      numClient.messagesBefore("9311"),
+      numClient.messagesBefore("9312"),
+    ]);
+    assert.equal(peerTimes.length, 2);
+    const minPeerWait = Math.min(...peerTimes) - global429At;
+    const maxPeerWait = Math.max(...peerTimes) - global429At;
+    assert.ok(
+      minPeerWait >= 190,
+      `expected numeric Retry-After global wait >= 190ms, got ${Math.round(minPeerWait)}ms`
+    );
+    assert.ok(
+      maxPeerWait < 1000,
+      `expected no stall > Retry-After + epsilon (<1000ms), got ${Math.round(maxPeerWait)}ms`
+    );
+
+    // Part C: HTTP-date Retry-After on Cloudflare 429.
+    let cfCalls = 0;
+    let cfAt = 0;
+    let cfPeerAt = 0;
+    let notifyCf!: () => void;
+    const hitCf = new Promise<void>((resolve) => {
+      notifyCf = resolve;
+    });
+    const httpDateRetry = new Date(Date.now() + 1200).toUTCString();
+
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      const pathname = new URL(String(input)).pathname;
+      if (pathname.includes("/channels/9320/")) {
+        cfCalls += 1;
+        if (cfCalls === 1) {
+          cfAt = performance.now();
+          setTimeout(notifyCf, 10);
+          return new Response("<html>Error 1015</html>", {
+            status: 429,
+            headers: {
+              "Content-Type": "text/html",
+              "Retry-After": httpDateRetry,
+            },
+          });
+        }
+        return new Response("[]", { status: 200 });
+      }
+      cfPeerAt = performance.now();
+      return new Response("[]", { status: 200 });
+    }) as typeof globalThis.fetch;
+
+    const dateClient = new DiscordClient("test-token", { rate: 10000 });
+    const pCf = dateClient.messagesBefore("9320");
+    await hitCf;
+    await Promise.all([pCf, dateClient.messagesBefore("9321")]);
+    const cfDelta = cfPeerAt - cfAt;
+    assert.ok(
+      cfDelta >= 200 && cfDelta < 2600,
+      `expected HTTP-date Retry-After pause without stall, got ${Math.round(cfDelta)}ms`
+    );
+    const diag = dateClient.getRateLimitDiagnostics();
+    assert.equal(diag.concurrencyInFlight, 0);
+    assert.equal(diag.concurrencyWaiters, 0);
+    assert.equal(diag.totalWaiters, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Round 4: AdaptiveConcurrencyController decreases quickly under pressure, recovers cautiously, and leaks zero permits", async () => {
+  // Deterministic unit checks on AdaptiveConcurrencyController.
+  let now = 0;
+  const ctrl = new AdaptiveConcurrencyController({
+    maxConcurrency: 4,
+    initialConcurrency: 2,
+    minConcurrency: 1,
+    decreaseFactor: 0.5,
+    recoveryStreak: 5,
+    pressureDebounceMs: 1000,
+    now: () => now,
+  });
+  assert.equal(ctrl.currentLimit, 2);
+
+  // 4 successes do not recover yet; 5th steps up +1 -> 3.
+  for (let i = 0; i < 4; i += 1) ctrl.onSuccess();
+  assert.equal(ctrl.currentLimit, 2);
+  ctrl.onSuccess();
+  assert.equal(ctrl.currentLimit, 3);
+
+  // tight_bucket gently steps down by 1 -> 2.
+  now += 2000;
+  ctrl.onPressure("tight_bucket");
+  assert.equal(ctrl.currentLimit, 2);
+
+  // Recover back to 4.
+  for (let i = 0; i < 10; i += 1) ctrl.onSuccess();
+  assert.equal(ctrl.currentLimit, 4);
+
+  // bucket_429 halves 4 -> 2; debounced second bucket_429 does not double-penalize.
+  now += 2000;
+  ctrl.onPressure("bucket_429");
+  assert.equal(ctrl.currentLimit, 2);
+  now += 200;
+  ctrl.onPressure("bucket_429");
+  assert.equal(ctrl.currentLimit, 2);
+
+  // global_429 collapses immediately to 1 (ignoring debounce).
+  ctrl.onPressure("global_429");
+  assert.equal(ctrl.currentLimit, 1);
+
+  // Permit idempotency and queued abort cleanup.
+  const p1 = await ctrl.acquire();
+  assert.equal(ctrl.activeCount, 1);
+  const ac = new AbortController();
+  const queued = ctrl.acquire(ac.signal);
+  assert.equal(ctrl.waiterCount, 1);
+  ac.abort(new Error("cancelled-waiter"));
+  await assert.rejects(queued, /cancelled-waiter/);
+  assert.equal(ctrl.waiterCount, 0);
+  p1.release();
+  p1.release(); // idempotent double release
+  assert.equal(ctrl.activeCount, 0);
+
+  // Integration check on DiscordClient: bounded cold start, drop on 429, cautious +1 recovery, 0 leaks on aborts/errors.
+  const originalFetch = globalThis.fetch;
+  let active = 0;
+  let peak = 0;
+  try {
+    globalThis.fetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      const pathname = new URL(String(input)).pathname;
+      active += 1;
+      if (active > peak) peak = active;
+      try {
+        if (pathname.includes("/channels/9450/")) {
+          throw new TypeError("simulated network error");
+        }
+        if (pathname.includes("/channels/9451/")) {
+          return new Response(
+            JSON.stringify({ code: 50001, message: "Missing Access" }),
+            { status: 403, headers: { "Content-Type": "application/json" } }
+          );
+        }
+        await new Promise<void>((resolve, reject) => {
+          const timer = setTimeout(resolve, 20);
+          init?.signal?.addEventListener(
+            "abort",
+            () => {
+              clearTimeout(timer);
+              reject(init.signal?.reason ?? new Error("aborted"));
+            },
+            { once: true }
+          );
+        });
+        return new Response("[]", { status: 200 });
+      } finally {
+        active -= 1;
+      }
+    }) as typeof globalThis.fetch;
+
+    const client = new DiscordClient("test-token", {
+      rate: 10000,
+      maxConcurrency: 4,
+      initialConcurrency: 2,
+      concurrencyRecoveryStreak: 6,
+      maxRetries: 1,
+    });
+    await Promise.all(
+      Array.from({ length: 6 }, (_, i) => client.messagesBefore(String(9400 + i)))
+    );
+    assert.ok(
+      peak <= 3,
+      `expected bounded adaptive concurrency during cold start + single +1 step, saw peak=${peak}`
+    );
+    assert.equal(client.currentConcurrency, 3, "expected exactly +1 recovery after 6 successes");
+
+    // Fire mixed aborts + errors and ensure zero leaked permits.
+    const abortAc = new AbortController();
+    setTimeout(() => abortAc.abort(new Error("stop-now")), 5);
+    await Promise.allSettled([
+      client.messagesBefore("9450"),
+      client.messagesBefore("9451"),
+      client.messagesBefore("9452", null, 100, abortAc.signal),
+      client.messagesBefore("9453", null, 100, abortAc.signal),
+      client.messagesBefore("9454", null, 100, abortAc.signal),
+    ]);
+    const diag = client.getRateLimitDiagnostics();
+    assert.equal(diag.concurrencyInFlight, 0);
+    assert.equal(diag.concurrencyWaiters, 0);
+    assert.equal(diag.totalInFlight, 0);
+    assert.equal(diag.totalWaiters, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Round 4: headerless routes remain bounded by conservative rate and adaptive concurrency without thundering herd", async () => {
+  const originalFetch = globalThis.fetch;
+  let active = 0;
+  let peak = 0;
+  let calls = 0;
+  try {
+    globalThis.fetch = (async () => {
+      calls += 1;
+      active += 1;
+      if (active > peak) peak = active;
+      await new Promise((resolve) => setTimeout(resolve, 25));
+      active -= 1;
+      return new Response(JSON.stringify([{ id: String(calls) }]), {
+        status: 200,
+      });
+    }) as typeof globalThis.fetch;
+
+    // Default client: ceiling=3, initialRate=1.5, initialConcurrency=2.
+    const client = new DiscordClient("test-token");
+    const started = performance.now();
+    await Promise.all(
+      Array.from({ length: 4 }, (_, i) => client.messagesBefore("9500", String(i + 1)))
+    );
+    const elapsedMs = performance.now() - started;
+    const diag = client.getRateLimitDiagnostics();
+
+    assert.equal(client.requests, 4);
+    assert.equal(client.rateLimited, 0);
+    assert.ok(
+      peak <= 2,
+      `expected headerless route bounded to <= 2 concurrent requests, saw peak=${peak}`
+    );
+    assert.ok(
+      elapsedMs >= 1200,
+      `expected conservative cold-start pacing on headerless route (>=1200ms for 4 reqs at 1.5/s), got ${Math.round(elapsedMs)}ms`
+    );
+    assert.equal(diag.concurrencyInFlight, 0);
+    assert.equal(diag.totalInFlight, 0);
+    assert.equal(diag.totalWaiters, 0);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test("Round 4: 51-channel 8-worker simulation with bucket headers, injected global 429s, and transient 403 achieves zero unintentional 429s and no stalls", async () => {
+  const originalFetch = globalThis.fetch;
+  const bucketState = new Map<string, { resetAt: number; remaining: number }>();
+  let totalFetches = 0;
+  let injectedGlobals = 0;
+  let injected403s = 0;
+  let unintentional429s = 0;
+  let maxGapMs = 0;
+  let lastSuccessAt = performance.now();
+
+  try {
+    globalThis.fetch = (async (input: string | URL | Request) => {
+      totalFetches += 1;
+      const pathname = new URL(String(input)).pathname;
+      const now = performance.now();
+
+      if ((totalFetches === 50 || totalFetches === 140) && injectedGlobals < 2) {
+        injectedGlobals += 1;
+        return new Response(
+          JSON.stringify({ global: true, retry_after: 0.08 }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-RateLimit-Global": "true",
+            },
+          }
+        );
+      }
+
+      if (totalFetches === 100 && injected403s < 1) {
+        injected403s += 1;
+        return new Response("<html><body>Cloudflare Challenge</body></html>", {
+          status: 403,
+          headers: {
+            "Content-Type": "text/html",
+            "Retry-After": "0.08",
+          },
+        });
+      }
+
+      let state = bucketState.get(pathname);
+      if (!state || now >= state.resetAt) {
+        state = { resetAt: now + 60, remaining: 5 };
+        bucketState.set(pathname, state);
+      }
+      if (state.remaining <= 0) {
+        unintentional429s += 1;
+        const retrySec = Math.max(0.02, (state.resetAt - now) / 1000);
+        return new Response(
+          JSON.stringify({ retry_after: retrySec, global: false }),
+          {
+            status: 429,
+            headers: {
+              "Content-Type": "application/json",
+              "X-RateLimit-Bucket": `r4-${pathname}`,
+              "X-RateLimit-Scope": "user",
+              "X-RateLimit-Limit": "5",
+              "X-RateLimit-Remaining": "0",
+              "X-RateLimit-Reset-After": retrySec.toFixed(3),
+            },
+          }
+        );
+      }
+      state.remaining -= 1;
+      const resetAfterSec = Math.max(0.01, (state.resetAt - now) / 1000);
+      const gap = now - lastSuccessAt;
+      if (gap > maxGapMs) maxGapMs = gap;
+      lastSuccessAt = now;
+
+      return new Response(JSON.stringify([{ id: String(totalFetches) }]), {
+        status: 200,
+        headers: {
+          "X-RateLimit-Bucket": `r4-${pathname}`,
+          "X-RateLimit-Limit": "5",
+          "X-RateLimit-Remaining": String(state.remaining),
+          "X-RateLimit-Reset-After": resetAfterSec.toFixed(3),
+        },
+      });
+    }) as typeof globalThis.fetch;
+
+    const client = new DiscordClient("test-token", {
+      rate: 120,
+      initialRate: 60,
+      maxConcurrency: 8,
+      initialConcurrency: 4,
+    });
+    const channelsCompleted: number[] = [];
+    for (let ch = 1; ch <= 51; ch += 1) {
+      let nextPage = 0;
+      const pagesPerChannel = 4;
+      await Promise.all(
+        Array.from({ length: 8 }, async () => {
+          for (;;) {
+            const p = nextPage;
+            nextPage += 1;
+            if (p >= pagesPerChannel) return;
+            await client.messagesBefore(String(9600 + ch), String(p + 1));
+          }
+        })
+      );
+      channelsCompleted.push(ch);
+    }
+
+    const diag = client.getRateLimitDiagnostics();
+    assert.equal(channelsCompleted.length, 51);
+    assert.equal(client.requests, 51 * 4);
+    assert.equal(
+      unintentional429s,
+      0,
+      `expected zero unintentional per-bucket 429s, got ${unintentional429s}`
+    );
+    assert.equal(client.rateLimited, injectedGlobals);
+    assert.ok(
+      maxGapMs < 1000,
+      `expected no stall > Retry-After + epsilon (<1000ms), got ${Math.round(maxGapMs)}ms`
+    );
+    assert.equal(diag.totalInFlight, 0);
+    assert.equal(diag.totalWaiters, 0);
+    assert.equal(diag.concurrencyInFlight, 0);
+    assert.equal(diag.concurrencyWaiters, 0);
   } finally {
     globalThis.fetch = originalFetch;
   }

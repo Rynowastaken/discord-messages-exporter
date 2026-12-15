@@ -4,9 +4,10 @@
  * Two behaviours here are not obvious and cost real time to discover:
  *
  * - Discord may omit rate-limit headers on some channel-history responses, so
- *   request pacing is shared across all workers via an AIMD limiter while
- *   per-route buckets still coordinate header-backed windows and cold-start
- *   probes.
+ *   request pacing is shared across all workers via a conservative AIMD
+ *   limiter and an adaptive concurrency controller, while header-backed routes
+ *   proactively learn per-route bucket limits and window durations from
+ *   ``X-RateLimit-*`` headers to stay under limits before hitting 429.
  * - ``before`` and ``after`` cannot be combined. When both are present Discord
  *   honours ``after``, ignores ``before``, and keeps serving the same first
  *   page, which silently duplicates thousands of records. Every walk here
@@ -21,9 +22,18 @@ export const DEFAULT_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
+export const DEFAULT_RATE = 3;
+export const DEFAULT_WORKERS = 4;
+
 const MAX_SEARCH_INDEX_RETRIES = 40;
 const MAX_BUCKET_WAIT_MS = 5_000;
 const MAX_HEADER_RESET_MS = 60_000;
+const MIN_WINDOW_MS = 20;
+const BUCKET_RESET_PAD_MS = 50;
+const BUCKET_TARGET_UTILIZATION = 0.85;
+const BUCKET_PACING_JITTER_FRAC = 0.15;
+const BUCKET_RESERVE_THRESHOLD = 5;
+const TIGHT_BUCKET_RATE_THRESHOLD = 1.5;
 
 export interface DiscordUser {
   id: string;
@@ -130,6 +140,27 @@ export interface RateLimiterOptions {
 
 export type RateLimitScope = "global" | "shared" | "cloudflare" | "user";
 
+export type ConcurrencyPressureReason =
+  | "global_429"
+  | "cloudflare_429"
+  | "transient_403"
+  | "bucket_429"
+  | "tight_bucket";
+
+export interface AdaptiveConcurrencyOptions {
+  maxConcurrency: number;
+  initialConcurrency?: number;
+  minConcurrency?: number;
+  decreaseFactor?: number;
+  recoveryStreak?: number;
+  pressureDebounceMs?: number;
+  now?: () => number;
+}
+
+export interface ConcurrencyPermit {
+  release(): void;
+}
+
 export interface RateLimitDiagnostics {
   currentRate: number;
   globalWaitMs: number;
@@ -138,6 +169,11 @@ export interface RateLimitDiagnostics {
   totalWaiters: number;
   requests: number;
   rateLimited: number;
+  concurrencyLimit?: number;
+  concurrencyMax?: number;
+  concurrencyInFlight?: number;
+  concurrencyWaiters?: number;
+  learnedBuckets?: number;
 }
 
 /**
@@ -185,7 +221,11 @@ export class RateLimiter {
     );
 
     const decreaseFactor = options.decreaseFactor ?? 0.65;
-    if (!Number.isFinite(decreaseFactor) || decreaseFactor <= 0 || decreaseFactor >= 1) {
+    if (
+      !Number.isFinite(decreaseFactor) ||
+      decreaseFactor <= 0 ||
+      decreaseFactor >= 1
+    ) {
       throw new Error("decreaseFactor must be in (0, 1)");
     }
     this.decreaseFactor = decreaseFactor;
@@ -231,18 +271,25 @@ export class RateLimiter {
 
   onRateLimit(
     retryAfterMs = 1000,
-    options: { pauseGlobal?: boolean } = {}
+    options: { pauseGlobal?: boolean; factor?: number } = {}
   ): void {
     const now = this.now();
     const clampedRetry =
       Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : 1000;
     const debounceWindow = Math.max(1000, Math.min(clampedRetry, 5000));
+    const factor =
+      options.factor !== undefined &&
+      Number.isFinite(options.factor) &&
+      options.factor > 0 &&
+      options.factor < 1
+        ? options.factor
+        : this.decreaseFactor;
     this.successStreak = 0;
     if (now - this.lastPenaltyAt >= debounceWindow) {
       this.lastPenaltyAt = now;
       this.effectiveRate = Math.max(
         this.minRate,
-        this.effectiveRate * this.decreaseFactor
+        this.effectiveRate * factor
       );
     }
     if (options.pauseGlobal !== false) {
@@ -335,14 +382,235 @@ export class RateLimiter {
   }
 }
 
+/**
+ * Adaptive in-flight concurrency gate shared across all workers.
+ *
+ * Drops concurrency rapidly under rate-limit / WAF pressure and recovers
+ * conservatively (+1 permit only after a sustained streak of clean responses).
+ * Permits are idempotent and waiters are cancellable via AbortSignal.
+ */
+export class AdaptiveConcurrencyController {
+  private readonly maxLimit: number;
+  private readonly minLimit: number;
+  private readonly decreaseFactor: number;
+  private readonly recoveryStreak: number;
+  private readonly pressureDebounceMs: number;
+  private readonly now: () => number;
+
+  private limit: number;
+  private inFlight = 0;
+  private successStreak = 0;
+  private lastPressureAt = -Infinity;
+  private readonly waiters: Array<() => void> = [];
+
+  constructor(options: AdaptiveConcurrencyOptions) {
+    if (!Number.isFinite(options.maxConcurrency) || options.maxConcurrency < 1) {
+      throw new Error("maxConcurrency must be >= 1");
+    }
+    this.maxLimit = Math.trunc(options.maxConcurrency);
+
+    const rawMin = options.minConcurrency ?? 1;
+    if (!Number.isFinite(rawMin) || rawMin < 1) {
+      throw new Error("minConcurrency must be >= 1");
+    }
+    this.minLimit = Math.min(this.maxLimit, Math.trunc(rawMin));
+
+    const rawInitial = options.initialConcurrency ?? this.maxLimit;
+    if (!Number.isFinite(rawInitial) || rawInitial < 1) {
+      throw new Error("initialConcurrency must be >= 1");
+    }
+    this.limit = Math.min(
+      this.maxLimit,
+      Math.max(this.minLimit, Math.trunc(rawInitial))
+    );
+
+    const decreaseFactor = options.decreaseFactor ?? 0.5;
+    if (
+      !Number.isFinite(decreaseFactor) ||
+      decreaseFactor <= 0 ||
+      decreaseFactor >= 1
+    ) {
+      throw new Error("decreaseFactor must be in (0, 1)");
+    }
+    this.decreaseFactor = decreaseFactor;
+
+    const recoveryStreak = options.recoveryStreak ?? 30;
+    if (!Number.isFinite(recoveryStreak) || recoveryStreak < 1) {
+      throw new Error("recoveryStreak must be >= 1");
+    }
+    this.recoveryStreak = Math.trunc(recoveryStreak);
+
+    const pressureDebounceMs = options.pressureDebounceMs ?? 1_500;
+    if (!Number.isFinite(pressureDebounceMs) || pressureDebounceMs < 0) {
+      throw new Error("pressureDebounceMs must be >= 0");
+    }
+    this.pressureDebounceMs = pressureDebounceMs;
+
+    this.now = options.now ?? (() => performance.now());
+  }
+
+  get currentLimit(): number {
+    return this.limit;
+  }
+
+  get maxConcurrency(): number {
+    return this.maxLimit;
+  }
+
+  get activeCount(): number {
+    return this.inFlight;
+  }
+
+  get waiterCount(): number {
+    return this.waiters.length;
+  }
+
+  private createPermit(): ConcurrencyPermit {
+    let released = false;
+    return {
+      release: () => {
+        if (released) return;
+        released = true;
+        this.inFlight = Math.max(0, this.inFlight - 1);
+        this.drainWaiters();
+      },
+    };
+  }
+
+  private drainWaiters(): void {
+    while (this.inFlight < this.limit && this.waiters.length > 0) {
+      const wake = this.waiters.shift()!;
+      wake();
+    }
+  }
+
+  acquire(signal?: AbortSignal): Promise<ConcurrencyPermit> {
+    if (signal?.aborted) {
+      return Promise.reject(
+        signal.reason instanceof Error ? signal.reason : new Error("aborted")
+      );
+    }
+    if (this.inFlight < this.limit && this.waiters.length === 0) {
+      this.inFlight += 1;
+      return Promise.resolve(this.createPermit());
+    }
+    return new Promise<ConcurrencyPermit>((resolve, reject) => {
+      const onWake = () => {
+        signal?.removeEventListener("abort", onAbort);
+        this.inFlight += 1;
+        resolve(this.createPermit());
+      };
+      const onAbort = () => {
+        const idx = this.waiters.indexOf(onWake);
+        if (idx >= 0) this.waiters.splice(idx, 1);
+        reject(
+          signal?.reason instanceof Error ? signal.reason : new Error("aborted")
+        );
+      };
+      this.waiters.push(onWake);
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  onPressure(reason: ConcurrencyPressureReason): void {
+    const now = this.now();
+    this.successStreak = 0;
+
+    if (
+      reason === "global_429" ||
+      reason === "cloudflare_429" ||
+      reason === "transient_403"
+    ) {
+      this.lastPressureAt = now;
+      this.limit = this.minLimit;
+      return;
+    }
+
+    if (now - this.lastPressureAt < this.pressureDebounceMs) {
+      return;
+    }
+    this.lastPressureAt = now;
+
+    if (reason === "bucket_429") {
+      this.limit = Math.max(
+        this.minLimit,
+        Math.floor(this.limit * this.decreaseFactor)
+      );
+    } else if (reason === "tight_bucket" && this.limit > 2) {
+      this.limit = Math.max(this.minLimit, this.limit - 1);
+    }
+  }
+
+  onSuccess(): void {
+    if (this.limit >= this.maxLimit) {
+      this.successStreak = 0;
+      return;
+    }
+    this.successStreak += 1;
+    if (this.successStreak >= this.recoveryStreak) {
+      this.successStreak = 0;
+      this.limit = Math.min(this.maxLimit, this.limit + 1);
+      this.drainWaiters();
+    }
+  }
+
+  nudge(): void {
+    this.drainWaiters();
+  }
+}
+
 interface BucketState {
   key: string;
   limit: number;
   remaining: number;
   resetAt: number;
+  windowMs: number | null;
+  windowSamples: number;
+  nextAllowedAt: number;
   inFlight: number;
   provisional: boolean;
+  headerless: boolean;
   waiters: Array<() => void>;
+}
+
+function updateWindowEstimate(
+  bucket: BucketState,
+  limit: number,
+  remaining: number,
+  resetAfterMs: number
+): void {
+  if (!Number.isFinite(limit) || limit <= 0 || !Number.isFinite(resetAfterMs)) {
+    return;
+  }
+  const clamped = Math.max(
+    MIN_WINDOW_MS,
+    Math.min(MAX_HEADER_RESET_MS, resetAfterMs)
+  );
+  const isFreshWindow =
+    remaining === limit - 1 || (limit === 1 && remaining === 0);
+  if (isFreshWindow) {
+    if (bucket.windowMs === null) {
+      bucket.windowMs = clamped;
+    } else {
+      bucket.windowMs = Math.max(
+        clamped * 0.9,
+        bucket.windowMs * 0.7 + clamped * 0.3
+      );
+    }
+    bucket.windowSamples += 1;
+  } else if (bucket.windowMs === null) {
+    const consumed = Math.max(1, limit - remaining);
+    const extrapolated =
+      consumed < limit
+        ? Math.min(clamped * 2, clamped * (limit / (limit - consumed)))
+        : clamped;
+    bucket.windowMs = Math.max(
+      MIN_WINDOW_MS,
+      Math.min(MAX_HEADER_RESET_MS, extrapolated)
+    );
+  } else if (clamped > bucket.windowMs) {
+    bucket.windowMs = clamped;
+  }
 }
 
 function routeBucketKey(path: string): string {
@@ -353,7 +621,11 @@ function routeBucketKey(path: string): string {
   );
 }
 
-function backoffWithJitter(attempt: number, baseMs = 1000, capMs = 30_000): number {
+function backoffWithJitter(
+  attempt: number,
+  baseMs = 1000,
+  capMs = 30_000
+): number {
   const exp = Math.min(baseMs * 2 ** attempt, capMs);
   return exp * (0.5 + Math.random() * 0.5);
 }
@@ -432,6 +704,14 @@ export function classifyRateLimitScope(
 export interface DiscordClientOptions {
   rate?: number;
   initialRate?: number;
+  minRate?: number;
+  decreaseFactor?: number;
+  additiveIncrease?: number;
+  recoveryStreak?: number;
+  jitterFraction?: number;
+  maxConcurrency?: number;
+  initialConcurrency?: number;
+  concurrencyRecoveryStreak?: number;
   timeout?: number;
   maxRetries?: number;
   isBot?: boolean;
@@ -445,7 +725,9 @@ export class DiscordClient {
   private readonly maxRetries: number;
   private readonly maxSearchIndexRetries = MAX_SEARCH_INDEX_RETRIES;
   private readonly userAgent: string;
+  private readonly ceilingRate: number;
   private readonly limiter: RateLimiter;
+  private readonly concurrency: AdaptiveConcurrencyController;
   private readonly routeToBucket = new Map<string, string>();
   private readonly buckets = new Map<string, BucketState>();
   private globalResetAt = 0;
@@ -461,20 +743,34 @@ export class DiscordClient {
     this.userAgent =
       options.userAgent ?? (options.isBot ? BOT_USER_AGENT : DEFAULT_USER_AGENT);
 
-    const ceilingRate = options.rate ?? 6;
+    const ceilingRate = options.rate ?? DEFAULT_RATE;
+    this.ceilingRate = ceilingRate;
     const initialRate =
       options.initialRate ??
-      (ceilingRate > 6 && ceilingRate <= 50 ? 6 : ceilingRate);
-    const minRate = Math.min(
-      ceilingRate,
-      Math.max(1.0, Math.min(3.5, ceilingRate * 0.35))
-    );
+      (ceilingRate <= 50 ? Math.min(ceilingRate, 1.5) : ceilingRate);
+    const minRate =
+      options.minRate ?? Math.min(ceilingRate, 0.4);
     this.limiter = new RateLimiter(ceilingRate, {
       initialRate,
       minRate,
-      decreaseFactor: 0.8,
-      additiveIncrease: 0.25,
-      recoveryStreak: 12,
+      decreaseFactor: options.decreaseFactor ?? 0.5,
+      additiveIncrease: options.additiveIncrease ?? 0.1,
+      recoveryStreak: options.recoveryStreak ?? 40,
+      jitterFraction: options.jitterFraction ?? 0.2,
+    });
+
+    const maxConcurrency =
+      options.maxConcurrency ?? (ceilingRate > 50 ? 8 : DEFAULT_WORKERS);
+    const initialConcurrency =
+      options.initialConcurrency ??
+      Math.min(maxConcurrency, ceilingRate > 50 ? 4 : 2);
+    this.concurrency = new AdaptiveConcurrencyController({
+      maxConcurrency,
+      initialConcurrency,
+      minConcurrency: 1,
+      decreaseFactor: 0.5,
+      recoveryStreak: options.concurrencyRecoveryStreak ?? 30,
+      pressureDebounceMs: 1_500,
     });
   }
 
@@ -482,13 +778,21 @@ export class DiscordClient {
     return this.limiter.currentRate;
   }
 
+  get currentConcurrency(): number {
+    return this.concurrency.currentLimit;
+  }
+
   getRateLimitDiagnostics(): RateLimitDiagnostics {
     const now = performance.now();
     let totalInFlight = 0;
     let totalWaiters = 0;
+    let learnedBuckets = 0;
     for (const bucket of this.buckets.values()) {
       totalInFlight += bucket.inFlight;
       totalWaiters += bucket.waiters.length;
+      if (!bucket.provisional && !bucket.headerless && bucket.windowMs !== null) {
+        learnedBuckets += 1;
+      }
     }
     return {
       currentRate: this.limiter.currentRate,
@@ -498,12 +802,18 @@ export class DiscordClient {
       totalWaiters,
       requests: this.requests,
       rateLimited: this.rateLimited,
+      concurrencyLimit: this.concurrency.currentLimit,
+      concurrencyMax: this.concurrency.maxConcurrency,
+      concurrencyInFlight: this.concurrency.activeCount,
+      concurrencyWaiters: this.concurrency.waiterCount,
+      learnedBuckets,
     };
   }
 
   nudgeWaiters(): void {
     const now = performance.now();
     if (this.globalResetAt > now) return;
+    this.concurrency.nudge();
     for (const bucket of this.buckets.values()) {
       if (bucket.waiters.length === 0) continue;
       if (bucket.resetAt <= now || bucket.remaining > bucket.inFlight) {
@@ -529,8 +839,12 @@ export class DiscordClient {
         limit: 1,
         remaining: 1,
         resetAt: 0,
+        windowMs: null,
+        windowSamples: 0,
+        nextAllowedAt: 0,
         inFlight: 0,
         provisional: true,
+        headerless: false,
         waiters: [],
       };
       this.buckets.set(mappedKey, bucket);
@@ -549,10 +863,56 @@ export class DiscordClient {
     for (const wake of waiters) wake();
   }
 
+  private effectiveBucketRemaining(bucket: BucketState): number {
+    if (!Number.isFinite(bucket.remaining)) return Infinity;
+    const reserve =
+      Number.isFinite(bucket.limit) && bucket.limit >= BUCKET_RESERVE_THRESHOLD
+        ? 1
+        : 0;
+    return Math.max(0, bucket.remaining - reserve);
+  }
+
+  private routeConcurrencyCap(bucket: BucketState): number {
+    if (bucket.headerless) {
+      return Math.max(
+        1,
+        this.ceilingRate > 50
+          ? this.concurrency.currentLimit
+          : Math.min(2, this.concurrency.currentLimit)
+      );
+    }
+    return this.effectiveBucketRemaining(bucket);
+  }
+
+  private advanceBucketPacing(bucket: BucketState, now: number): void {
+    if (
+      bucket.headerless ||
+      bucket.windowMs === null ||
+      !Number.isFinite(bucket.limit) ||
+      bucket.limit <= 1
+    ) {
+      return;
+    }
+    const effectiveRemaining = Math.max(1, this.effectiveBucketRemaining(bucket));
+    const idealIntervalMs =
+      bucket.windowMs / (bucket.limit * BUCKET_TARGET_UTILIZATION);
+    const budgetIntervalMs =
+      bucket.resetAt > now
+        ? Math.max(0, bucket.resetAt - now) / effectiveRemaining
+        : 0;
+    const spacingMs = Math.min(
+      bucket.windowMs,
+      Math.max(idealIntervalMs, budgetIntervalMs * 0.9)
+    );
+    const jittered = spacingMs * (1 + Math.random() * BUCKET_PACING_JITTER_FRAC);
+    bucket.nextAllowedAt = Math.max(bucket.nextAllowedAt, now + jittered);
+  }
+
   private releaseBucketReservation(bucket: BucketState): void {
     bucket.inFlight = Math.max(0, bucket.inFlight - 1);
-    const wakeCount = Number.isFinite(bucket.remaining)
-      ? Math.max(1, bucket.remaining - bucket.inFlight)
+    const cap = this.routeConcurrencyCap(bucket);
+    const wakeCount = Number.isFinite(cap)
+      ? Math.max(1, cap - bucket.inFlight)
       : undefined;
     this.notifyBucket(bucket, wakeCount);
   }
@@ -608,7 +968,7 @@ export class DiscordClient {
   private async waitForRateLimits(
     routeKey: string,
     signal?: AbortSignal
-  ): Promise<BucketState> {
+  ): Promise<{ bucket: BucketState; permit: ConcurrencyPermit }> {
     for (;;) {
       if (signal?.aborted) {
         throw signal.reason instanceof Error
@@ -626,16 +986,24 @@ export class DiscordClient {
         bucket.resetAt = 0;
       }
 
+      const effectiveRemaining = this.effectiveBucketRemaining(bucket);
+
+      // Hold zero permits and zero bucket reservations while sleeping on cooldowns
+      // or proactive per-bucket spacing.
       let waitMs = this.globalResetAt - now;
-      if (bucket.remaining <= 0 && bucket.resetAt > now) {
+      if (effectiveRemaining <= 0 && bucket.resetAt > now) {
         waitMs = Math.max(waitMs, bucket.resetAt - now);
+      }
+      if (!bucket.headerless && bucket.nextAllowedAt > now) {
+        waitMs = Math.max(waitMs, bucket.nextAllowedAt - now);
       }
       if (waitMs > 0) {
         await sleep(waitMs + this.wakeupJitter(waitMs), signal);
         continue;
       }
 
-      const available = bucket.remaining - bucket.inFlight;
+      const routeCap = this.routeConcurrencyCap(bucket);
+      const available = routeCap - bucket.inFlight;
       if (available <= 0) {
         if (bucket.inFlight > 0) {
           const maxWait =
@@ -652,26 +1020,58 @@ export class DiscordClient {
         }
       }
 
+      // Acquire global adaptive concurrency permit before reserving bucket slot.
+      const permit = await this.concurrency.acquire(signal);
+
+      const afterPermit = performance.now();
+      const currentBucket = this.getOrCreateBucket(routeKey);
+      if (
+        (currentBucket.resetAt > 0 && currentBucket.resetAt <= afterPermit) ||
+        (currentBucket.remaining <= 0 && currentBucket.resetAt <= afterPermit)
+      ) {
+        currentBucket.remaining =
+          currentBucket.limit > 0 ? currentBucket.limit : 1;
+        currentBucket.resetAt = 0;
+      }
+
+      const currentEffectiveRemaining =
+        this.effectiveBucketRemaining(currentBucket);
+      const currentRouteCap = this.routeConcurrencyCap(currentBucket);
+      if (
+        this.globalResetAt > afterPermit ||
+        (currentEffectiveRemaining <= 0 &&
+          currentBucket.resetAt > afterPermit) ||
+        (!currentBucket.headerless &&
+          currentBucket.nextAllowedAt > afterPermit) ||
+        currentRouteCap - currentBucket.inFlight <= 0
+      ) {
+        permit.release();
+        continue;
+      }
+
       // Reserve the bucket slot BEFORE waiting on the global limiter so
       // losing or aborted waiters never consume future pacing slots.
-      bucket.inFlight += 1;
+      currentBucket.inFlight += 1;
+      this.advanceBucketPacing(currentBucket, afterPermit);
       try {
         await this.limiter.wait(signal);
       } catch (err) {
-        this.releaseBucketReservation(bucket);
+        this.releaseBucketReservation(currentBucket);
+        permit.release();
         throw err;
       }
 
       const afterPace = performance.now();
       if (
         this.globalResetAt > afterPace ||
-        (bucket.remaining <= 0 && bucket.resetAt > afterPace)
+        (currentBucket.remaining <= 0 && currentBucket.resetAt > afterPace)
       ) {
-        this.releaseBucketReservation(bucket);
+        this.releaseBucketReservation(currentBucket);
+        permit.release();
         continue;
       }
 
-      return bucket;
+      return { bucket: currentBucket, permit };
     }
   }
 
@@ -705,11 +1105,21 @@ export class DiscordClient {
         resetAfterMs = Math.max(0, resetEpochSec * 1000 - serverNowMs);
       }
     }
+    if (resetAfterMs === null && !responseOk) {
+      const retrySec = parseRetryAfterHeader(headers.get("retry-after"));
+      if (retrySec !== null) {
+        resetAfterMs = retrySec * 1000;
+      }
+    }
     if (resetAfterMs !== null && responseOk) {
       resetAfterMs = Math.min(resetAfterMs, MAX_HEADER_RESET_MS);
     }
 
-    if (remainingRaw === null || remainingRaw.trim() === "" || resetAfterMs === null) {
+    if (
+      remainingRaw === null ||
+      remainingRaw.trim() === "" ||
+      resetAfterMs === null
+    ) {
       if (responseOk) {
         const existingKey = this.routeToBucket.get(routeKey);
         const existing = existingKey ? this.buckets.get(existingKey) : undefined;
@@ -718,9 +1128,12 @@ export class DiscordClient {
           (existing.provisional || !Number.isFinite(existing.limit))
         ) {
           existing.provisional = false;
+          existing.headerless = true;
           existing.limit = Infinity;
           existing.remaining = Infinity;
           existing.resetAt = 0;
+          existing.windowMs = null;
+          existing.nextAllowedAt = 0;
           this.notifyBucket(existing);
         }
       }
@@ -731,61 +1144,91 @@ export class DiscordClient {
     if (!Number.isFinite(remaining) || remaining < 0) return;
 
     const parsedLimit =
-      limitRaw !== null && limitRaw.trim() !== "" ? Number(limitRaw.trim()) : NaN;
+      limitRaw !== null && limitRaw.trim() !== ""
+        ? Number(limitRaw.trim())
+        : NaN;
     const limit =
       Number.isFinite(parsedLimit) && parsedLimit > 0 ? parsedLimit : undefined;
 
     const now = performance.now();
-    const resetAt = now + resetAfterMs + 50;
+    const resetAt = now + resetAfterMs + BUCKET_RESET_PAD_MS;
     const prevKey = this.routeToBucket.get(routeKey);
     const bucketKey = bucketId
       ? `${routeKey}:${bucketId}`
       : (prevKey ?? routeKey);
     this.routeToBucket.set(routeKey, bucketKey);
 
-    const existing = this.buckets.get(bucketKey);
-    if (!existing) {
-      const bucket: BucketState = {
+    let bucket = this.buckets.get(bucketKey);
+    if (!bucket) {
+      const learnedLimit = limit ?? Math.max(1, remaining + 1);
+      bucket = {
         key: bucketKey,
-        limit: limit ?? Math.max(1, remaining + 1),
+        limit: learnedLimit,
         remaining,
         resetAt,
+        windowMs: null,
+        windowSamples: 0,
+        nextAllowedAt: 0,
         inFlight: 0,
         provisional: false,
+        headerless: false,
         waiters: [],
       };
+      updateWindowEstimate(bucket, learnedLimit, remaining, resetAfterMs);
       this.buckets.set(bucketKey, bucket);
       if (prevKey && prevKey !== bucketKey) {
         const prevBucket = this.buckets.get(prevKey);
         if (prevBucket) this.notifyBucket(prevBucket);
       }
+      this.checkTightBucket(bucket);
       return;
     }
 
-    const wasProvisional = existing.provisional;
-    existing.provisional = false;
+    const wasProvisional = bucket.provisional;
+    bucket.provisional = false;
+    bucket.headerless = false;
     if (limit !== undefined) {
-      existing.limit = limit;
+      bucket.limit = limit;
     }
 
-    if (wasProvisional || existing.resetAt <= now) {
-      existing.remaining = remaining;
-      existing.resetAt = resetAt;
-    } else if (resetAt > existing.resetAt + 250 && remaining > 0) {
+    updateWindowEstimate(bucket, bucket.limit, remaining, resetAfterMs);
+
+    if (wasProvisional || bucket.resetAt <= now) {
+      bucket.remaining = remaining;
+      bucket.resetAt = resetAt;
+    } else if (resetAt > bucket.resetAt + 250 && remaining > 0) {
       // Newer rate-limit window started while response was in flight.
-      existing.remaining = remaining;
-      existing.resetAt = resetAt;
+      bucket.remaining = remaining;
+      bucket.resetAt = resetAt;
     } else {
       // Same window: keep remaining monotonic so out-of-order responses never inflate it.
-      existing.remaining = Math.min(existing.remaining, remaining);
-      existing.resetAt = Math.max(existing.resetAt, resetAt);
+      bucket.remaining = Math.min(bucket.remaining, remaining);
+      bucket.resetAt = Math.max(bucket.resetAt, resetAt);
     }
 
-    if (existing.remaining > existing.inFlight) {
-      const wakeCount = Number.isFinite(existing.remaining)
-        ? existing.remaining - existing.inFlight
+    this.checkTightBucket(bucket);
+
+    const effRem = this.effectiveBucketRemaining(bucket);
+    if (effRem > bucket.inFlight) {
+      const wakeCount = Number.isFinite(effRem)
+        ? effRem - bucket.inFlight
         : undefined;
-      this.notifyBucket(existing, wakeCount);
+      this.notifyBucket(bucket, wakeCount);
+    }
+  }
+
+  private checkTightBucket(bucket: BucketState): void {
+    if (
+      bucket.headerless ||
+      bucket.windowMs === null ||
+      !Number.isFinite(bucket.limit) ||
+      bucket.windowMs <= 0
+    ) {
+      return;
+    }
+    const nominalRate = (bucket.limit * 1000) / bucket.windowMs;
+    if (nominalRate < TIGHT_BUCKET_RATE_THRESHOLD) {
+      this.concurrency.onPressure("tight_bucket");
     }
   }
 
@@ -813,7 +1256,7 @@ export class DiscordClient {
           ? externalSignal.reason
           : new Error("aborted");
       }
-      const reservedBucket = await this.waitForRateLimits(
+      const { bucket: reservedBucket, permit } = await this.waitForRateLimits(
         routeKey,
         externalSignal
       );
@@ -841,10 +1284,12 @@ export class DiscordClient {
             );
           }
           sleepAfterMs =
-            this.retryAfter(body, response.headers, searchIndexAttempt - 1) * 1000;
+            this.retryAfter(body, response.headers, searchIndexAttempt - 1) *
+            1000;
         } else if (response.ok) {
           this.requests += 1;
           this.limiter.onSuccess();
+          this.concurrency.onSuccess();
           return (await response.json()) as T;
         } else {
           const body = await response.text();
@@ -853,7 +1298,13 @@ export class DiscordClient {
             lastError = "HTTP 429";
             rateLimitAttempt += 1;
             const delayMs =
-              this.retryAfter(body, response.headers, rateLimitAttempt - 1) * 1000;
+              this.retryAfter(
+                body,
+                response.headers,
+                rateLimitAttempt - 1,
+                2.0,
+                60
+              ) * 1000;
             const until = performance.now() + delayMs;
             const scope = classifyRateLimitScope(body, response.headers);
             if (
@@ -862,7 +1313,13 @@ export class DiscordClient {
               scope === "cloudflare"
             ) {
               this.globalResetAt = Math.max(this.globalResetAt, until);
-              this.limiter.onRateLimit(delayMs, { pauseGlobal: true });
+              this.limiter.onRateLimit(delayMs, {
+                pauseGlobal: true,
+                factor: scope === "cloudflare" ? 0.4 : undefined,
+              });
+              this.concurrency.onPressure(
+                scope === "cloudflare" ? "cloudflare_429" : "global_429"
+              );
             } else {
               const headerBucket = response.headers.get("x-ratelimit-bucket");
               const bucketKey = headerBucket
@@ -873,6 +1330,10 @@ export class DiscordClient {
               if (existing) {
                 existing.remaining = 0;
                 existing.resetAt = Math.max(existing.resetAt, until);
+                existing.nextAllowedAt = Math.max(
+                  existing.nextAllowedAt,
+                  until
+                );
                 existing.provisional = false;
               } else {
                 this.buckets.set(bucketKey, {
@@ -880,23 +1341,42 @@ export class DiscordClient {
                   limit: 1,
                   remaining: 0,
                   resetAt: until,
+                  windowMs: null,
+                  windowSamples: 0,
+                  nextAllowedAt: until,
                   inFlight: 0,
                   provisional: false,
+                  headerless: false,
                   waiters: [],
                 });
               }
               this.limiter.onRateLimit(delayMs, { pauseGlobal: false });
+              this.concurrency.onPressure("bucket_429");
             }
             // HTTP 429 never fails a range/channel by itself; waitForRateLimits()
             // on the next loop iteration performs the single authoritative cooldown wait.
-          } else if (
-            [500, 502, 503, 504].includes(response.status) ||
-            (response.status === 403 && !isDiscordJsonError(body))
-          ) {
-            lastError =
-              response.status === 403
-                ? "HTTP 403 (non-JSON)"
-                : `HTTP ${response.status}`;
+          } else if (response.status === 403 && !isDiscordJsonError(body)) {
+            lastError = "HTTP 403 (non-JSON)";
+            errorAttempt += 1;
+            if (errorAttempt >= this.maxRetries) break;
+            const headerRetry = parseRetryAfterHeader(
+              response.headers.get("retry-after")
+            );
+            const cooldownMs =
+              headerRetry !== null
+                ? (Math.max(0.1, headerRetry) + 0.15 + Math.random() * 0.2) *
+                  1000
+                : backoffWithJitter(errorAttempt - 1, 1_500, 60_000);
+            const until = performance.now() + cooldownMs;
+            this.globalResetAt = Math.max(this.globalResetAt, until);
+            this.limiter.onRateLimit(cooldownMs, {
+              pauseGlobal: true,
+              factor: 0.4,
+            });
+            this.concurrency.onPressure("transient_403");
+            // Next loop iteration waits via globalResetAt in waitForRateLimits().
+          } else if ([500, 502, 503, 504].includes(response.status)) {
+            lastError = `HTTP ${response.status}`;
             errorAttempt += 1;
             if (errorAttempt >= this.maxRetries) break;
             sleepAfterMs = backoffWithJitter(errorAttempt - 1, 1000, 30_000);
@@ -913,6 +1393,7 @@ export class DiscordClient {
         sleepAfterMs = backoffWithJitter(errorAttempt - 1, 750, 20_000);
       } finally {
         this.releaseBucketReservation(reservedBucket);
+        permit.release();
       }
       if (sleepAfterMs > 0) {
         await sleep(sleepAfterMs, externalSignal);
@@ -925,8 +1406,14 @@ export class DiscordClient {
     );
   }
 
-  private retryAfter(body: string, headers: Headers, attempt: number): number {
-    const jitter = Math.random() * 0.25;
+  private retryAfter(
+    body: string,
+    headers: Headers,
+    attempt: number,
+    fallbackBaseSec = 1,
+    fallbackCapSec = 30
+  ): number {
+    const jitter = Math.random() * 0.2;
     try {
       const parsed = JSON.parse(body) as { retry_after?: number };
       if (
@@ -948,7 +1435,10 @@ export class DiscordClient {
     if (retryHeader !== null) {
       return Math.max(0.1, retryHeader) + 0.15 + jitter;
     }
-    return Math.min(1 * 2 ** attempt, 30) * (0.5 + Math.random() * 0.5);
+    return (
+      Math.min(fallbackBaseSec * 2 ** attempt, fallbackCapSec) *
+      (0.5 + Math.random() * 0.5)
+    );
   }
 
   me(): Promise<DiscordUser> {
@@ -982,7 +1472,8 @@ export class DiscordClient {
       `/channels/${channelId}/messages`,
       {
         limit,
-        before: before === null || before === undefined ? undefined : String(before),
+        before:
+          before === null || before === undefined ? undefined : String(before),
       },
       { signal }
     );
@@ -1043,9 +1534,9 @@ export class DiscordClient {
     query: string,
     limit = 25
   ): Promise<DiscordMember[]> {
-    return this.get<DiscordMember[]>(
-      `/guilds/${guildId}/members/search`,
-      { query, limit }
-    );
+    return this.get<DiscordMember[]>(`/guilds/${guildId}/members/search`, {
+      query,
+      limit,
+    });
   }
 }
