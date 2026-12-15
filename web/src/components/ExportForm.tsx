@@ -241,6 +241,7 @@ export default function ExportForm({
   }, [fields]);
 
   const hasToken = Boolean(serverToken || sessionToken);
+  const effectiveIsBot = serverToken ? serverTokenIsBot : fields.is_bot;
   const tokenUsable =
     hasToken && !identityLoading && !identityError && !statusLoading && serverOnline;
   const mode = fields.mode;
@@ -898,6 +899,33 @@ export default function ExportForm({
                 </button>
               ) : null}
             </div>
+          ) : !effectiveIsBot ? (
+            <div className="user-token-warning" role="alert">
+              <span className="user-token-warning-icon" aria-hidden="true">
+                <AlertTriangle size={17} strokeWidth={1.6} />
+              </span>
+              <div className="user-token-warning-copy">
+                <strong>Connected with a User Token — enforcement risk</strong>
+                <p>
+                  Automating a user account (&ldquo;self-botting&rdquo;) violates
+                  Discord&apos;s Terms of Service and can result in
+                  platform-manipulation enforcement, account strikes, or
+                  suspension, plus token exposure risk.
+                </p>
+                <p>
+                  Switch to a <strong>Bot Token</strong> (Developer Portal → Bot
+                  → Enable <em>Message Content Intent</em> → Invite with{" "}
+                  <em>View Channel</em> + <em>Read Message History</em>).
+                </p>
+              </div>
+              <button
+                type="button"
+                className="soft-button"
+                onClick={serverToken ? onRequestToken : () => openSettings("token")}
+              >
+                Switch to Bot token
+              </button>
+            </div>
           ) : null}
 
           <fieldset className="scope-cards">
@@ -1349,14 +1377,25 @@ export default function ExportForm({
           {lookup ? (
             <div className="preview-result">
               {mode === "author" ? (
-                <>
-                  <strong>{fmt(lookup.info?.total_results)}</strong>
-                  <span>messages found</span>
-                  <span>
-                    {shortDate(lookup.info?.first_timestamp)} →{" "}
-                    {shortDate(lookup.info?.last_timestamp)}
-                  </span>
-                </>
+                lookup.info?.total_results !== null &&
+                lookup.info?.total_results !== undefined ? (
+                  <>
+                    <strong>{fmt(lookup.info.total_results)}</strong>
+                    <span>messages found</span>
+                    <span>
+                      {shortDate(lookup.info.first_timestamp)} →{" "}
+                      {shortDate(lookup.info.last_timestamp)}
+                    </span>
+                  </>
+                ) : (
+                  <>
+                    <strong>Ready to scan</strong>
+                    <span>
+                      {lookup.info?.note ||
+                        "Search counts unavailable in bot mode."}
+                    </span>
+                  </>
+                )
               ) : mode === "server" ? (
                 lookup.info?.total_results !== null &&
                 lookup.info?.total_results !== undefined ? (
@@ -1374,7 +1413,11 @@ export default function ExportForm({
                       {fmt(lookup.channel_count ?? lookup.channels?.length ?? 0)}
                     </strong>
                     <span>text channels</span>
-                    <span>{lookup.guild?.name ?? "Server ready"}</span>
+                    <span>
+                      {lookup.info?.note
+                        ? `${lookup.guild?.name ?? "Server ready"} · ${lookup.info.note}`
+                        : (lookup.guild?.name ?? "Server ready")}
+                    </span>
                   </>
                 )
               ) : lookup.info?.total_results !== null &&
@@ -1390,7 +1433,11 @@ export default function ExportForm({
               ) : (
                 <>
                   <strong>{lookup.channel?.name ?? "Channel ready"}</strong>
-                  <span>{lookup.guild?.name ?? "Ready to export"}</span>
+                  <span>
+                    {lookup.info?.note
+                      ? `${lookup.guild?.name ?? "Ready to export"} · ${lookup.info.note}`
+                      : (lookup.guild?.name ?? "Ready to export")}
+                  </span>
                 </>
               )}
             </div>

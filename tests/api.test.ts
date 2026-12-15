@@ -379,14 +379,15 @@ test("AIMD multiplicative decrease, wave debouncing, additive recovery, and Disc
   }
   assert.equal(limiter.currentRate, 1.0);
 
-  // Round 4 conservative cold start on DiscordClient: <=50 starts at min(rate, 1.5); >50 starts at rate.
+  // Round 5 tuned conservative cold start on DiscordClient: <=50 starts at min(rate, min(5, max(1.5, 0.7*rate))); >50 starts at rate.
   assert.equal(DEFAULT_RATE, 3);
   assert.equal(DEFAULT_WORKERS, 4);
-  assert.equal(new DiscordClient("tok").currentRate, 1.5);
+  assert.equal(new DiscordClient("tok").currentRate, 2.1);
   assert.equal(new DiscordClient("tok").currentConcurrency, 2);
-  assert.equal(new DiscordClient("tok", { rate: 10 }).currentRate, 1.5);
-  assert.equal(new DiscordClient("tok", { rate: 50 }).currentRate, 1.5);
-  assert.equal(new DiscordClient("tok", { rate: 4 }).currentRate, 1.5);
+  assert.equal(new DiscordClient("tok", { rate: 10 }).currentRate, 5);
+  assert.equal(new DiscordClient("tok", { rate: 50 }).currentRate, 5);
+  assert.equal(new DiscordClient("tok", { rate: 4 }).currentRate, 2.8);
+  assert.equal(new DiscordClient("tok", { rate: 2 }).currentRate, 1.5);
   assert.equal(new DiscordClient("tok", { rate: 1 }).currentRate, 1);
   assert.equal(new DiscordClient("tok", { rate: 10000 }).currentRate, 10000);
   assert.equal(new DiscordClient("tok", { rate: 10, initialRate: 8 }).currentRate, 8);
@@ -1185,7 +1186,7 @@ test("Round 4: conservative cold start ramps up slowly only after sustained succ
   try {
     globalThis.fetch = (async () => {
       calls += 1;
-      if (calls === 42) {
+      if (calls === 12) {
         return new Response(
           JSON.stringify({ retry_after: 0.02, global: false }),
           {
@@ -1201,7 +1202,7 @@ test("Round 4: conservative cold start ramps up slowly only after sustained succ
       return new Response("[]", { status: 200 });
     }) as typeof globalThis.fetch;
 
-    // Use high initial/ceiling scale with default Round 4 recoveryStreak=40 and additiveIncrease=0.1
+    // Use high initial/ceiling scale with default Round 5 recoveryStreak=10 and additiveIncrease=0.25
     // to keep test fast while verifying exact streak & step semantics.
     const client = new DiscordClient("test-token", {
       rate: 100,
@@ -1210,25 +1211,25 @@ test("Round 4: conservative cold start ramps up slowly only after sustained succ
     });
     assert.equal(client.currentRate, 80);
 
-    // 39 consecutive successes must NOT ramp up yet.
-    for (let i = 0; i < 39; i += 1) {
+    // 9 consecutive successes must NOT ramp up yet.
+    for (let i = 0; i < 9; i += 1) {
       await client.messagesBefore("9200", String(i + 1));
     }
     assert.equal(client.currentRate, 80);
 
-    // 40th consecutive success adds +0.1 (slow ramp-up).
-    await client.messagesBefore("9200", "40");
+    // 10th consecutive success adds +0.25.
+    await client.messagesBefore("9200", "10");
     assert.ok(
-      Math.abs(client.currentRate - 80.1) < 1e-9,
-      `expected slow +0.1 step to 80.1, got ${client.currentRate}`
+      Math.abs(client.currentRate - 80.25) < 1e-9,
+      `expected +0.25 step to 80.25, got ${client.currentRate}`
     );
 
-    // 1 success, then a 429 on call 42 -> multiplicative halving (80.1 * 0.5 = 40.05) and streak reset.
-    await client.messagesBefore("9200", "41");
-    await client.messagesBefore("9200", "42");
+    // 1 success, then a 429 on call 12 -> multiplicative halving (80.25 * 0.5 = 40.125) and streak reset.
+    await client.messagesBefore("9200", "11");
+    await client.messagesBefore("9200", "12");
     assert.ok(
-      Math.abs(client.currentRate - 40.05) < 1e-9,
-      `expected fast 0.5x backoff to 40.05, got ${client.currentRate}`
+      Math.abs(client.currentRate - 40.125) < 1e-9,
+      `expected fast 0.5x backoff to 40.125, got ${client.currentRate}`
     );
   } finally {
     globalThis.fetch = originalFetch;

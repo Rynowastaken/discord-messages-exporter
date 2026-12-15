@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import {
+  AlertTriangle,
   ClipboardPaste,
   Eye,
   EyeOff,
@@ -23,7 +24,7 @@ export default function TokenPrompt({
 }: TokenPromptProps) {
   const [status, setStatus] = useState<TokenStatus | null>(null);
   const [token, setToken] = useState("");
-  const [isBot, setIsBot] = useState(false);
+  const [isBot, setIsBot] = useState(true);
   const [remember, setRemember] = useState(true);
   const [visible, setVisible] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -42,7 +43,7 @@ export default function TokenPrompt({
       .then((value) => {
         if (cancelled) return;
         setStatus(value);
-        setIsBot(value.is_bot);
+        setIsBot(value.configured ? value.is_bot : true);
         setRemember(
           value.storage === "os-keychain" || value.storage === "encrypted-file"
         );
@@ -174,15 +175,44 @@ export default function TokenPrompt({
         </p>
 
         {envConfigured ? (
-          <div className="token-status-card">
-            <ShieldCheck size={17} strokeWidth={1.5} aria-hidden="true" />
-            <div>
-              <strong>Configured by the server</strong>
-              <span>
-                DISCORD_TOKEN is set. Change it in the service environment.
-              </span>
+          <>
+            <div className="token-status-card">
+              <ShieldCheck size={17} strokeWidth={1.5} aria-hidden="true" />
+              <div>
+                <strong>
+                  Configured by the server
+                  {status?.is_bot ? " (Bot token)" : " (User token)"}
+                </strong>
+                <span>
+                  {status?.is_bot
+                    ? "DISCORD_BOT_TOKEN / DISCORD_TOKEN is set in the service environment."
+                    : "DISCORD_TOKEN is set as a user token. Prefer DISCORD_BOT_TOKEN in the service environment."}
+                </span>
+              </div>
             </div>
-          </div>
+            {!status?.is_bot ? (
+              <div className="user-token-warning" role="alert">
+                <span className="user-token-warning-icon" aria-hidden="true">
+                  <AlertTriangle size={17} strokeWidth={1.6} />
+                </span>
+                <div className="user-token-warning-copy">
+                  <strong>User token risk — switch to a Bot Token</strong>
+                  <p>
+                    Automating a user account (&ldquo;self-botting&rdquo;) violates
+                    Discord&apos;s Terms of Service and can trigger
+                    platform-manipulation enforcement, account strikes, or
+                    suspension, in addition to token exposure risk.
+                  </p>
+                  <p>
+                    <strong>Recommended:</strong> configure{" "}
+                    <code>DISCORD_BOT_TOKEN</code> instead (Developer Portal → Bot →
+                    Enable <em>Message Content Intent</em> → Invite with{" "}
+                    <em>View Channel</em> + <em>Read Message History</em>).
+                  </p>
+                </div>
+              </div>
+            ) : null}
+          </>
         ) : (
           <>
             <div className="token-field">
@@ -237,7 +267,8 @@ export default function TokenPrompt({
                 </button>
               </div>
               <span className="token-help" id="tokenHelp">
-                Bot tokens need the Bot option. User tokens are sent as-is.
+                Bot tokens are recommended (leading &ldquo;Bot &rdquo; prefix is
+                stripped automatically). User tokens are sent as-is.
               </span>
             </div>
 
@@ -246,20 +277,51 @@ export default function TokenPrompt({
               <div>
                 <button
                   type="button"
+                  aria-pressed={isBot}
+                  onClick={() => setIsBot(true)}
+                >
+                  Bot
+                  <span className="token-rec-badge">Recommended</span>
+                </button>
+                <button
+                  type="button"
                   aria-pressed={!isBot}
                   onClick={() => setIsBot(false)}
                 >
                   User
                 </button>
-                <button
-                  type="button"
-                  aria-pressed={isBot}
-                  onClick={() => setIsBot(true)}
-                >
-                  Bot
-                </button>
               </div>
             </fieldset>
+
+            {!isBot ? (
+              <div className="user-token-warning" role="alert">
+                <span className="user-token-warning-icon" aria-hidden="true">
+                  <AlertTriangle size={17} strokeWidth={1.6} />
+                </span>
+                <div className="user-token-warning-copy">
+                  <strong>User token warning — self-botting risk</strong>
+                  <p>
+                    Automating a user account (&ldquo;self-botting&rdquo;) violates
+                    Discord&apos;s Terms of Service and can lead to
+                    platform-manipulation enforcement, account strikes, or
+                    suspension, plus token exposure risk.
+                  </p>
+                  <p>
+                    We strongly recommend using a <strong>Bot Token</strong>{" "}
+                    (Developer Portal → Bot → Enable{" "}
+                    <em>Message Content Intent</em> → Invite with{" "}
+                    <em>View Channel</em> + <em>Read Message History</em>).
+                  </p>
+                  <button
+                    type="button"
+                    className="soft-button user-token-warning-cta"
+                    onClick={() => setIsBot(true)}
+                  >
+                    Switch to Bot token
+                  </button>
+                </div>
+              </div>
+            ) : null}
 
             <label
               className={`token-remember${canRemember ? "" : " token-remember--disabled"}`}
@@ -288,12 +350,29 @@ export default function TokenPrompt({
             </label>
 
             <details className="token-help-box">
-              <summary>Where do I find my token?</summary>
-              <p>
-                Bot token: Discord Developer Portal → your app → Bot → Reset
-                Token. User token: use the token your exporter already uses.
-                The browser never stores it.
-              </p>
+              <summary>Bot setup checklist &amp; limitations</summary>
+              <ul className="token-help-list">
+                <li>
+                  <strong>Get a Bot Token:</strong> Discord Developer Portal →
+                  your app → <em>Bot</em> → <em>Reset Token</em>.
+                </li>
+                <li>
+                  <strong>Enable Message Content Intent:</strong> under{" "}
+                  <em>Privileged Gateway Intents</em>, toggle{" "}
+                  <em>Message Content Intent</em> on so message text is
+                  readable.
+                </li>
+                <li>
+                  <strong>Invite permissions:</strong> invite the bot with{" "}
+                  <em>View Channel</em> and <em>Read Message History</em>.
+                </li>
+                <li>
+                  <strong>Bot limitations:</strong> bots cannot read DMs and
+                  only see servers they are invited to. Channels without read
+                  access are gracefully skipped as <code>no_access</code>, and
+                  message search counts are unavailable in bot mode.
+                </li>
+              </ul>
             </details>
 
             {stored ? (

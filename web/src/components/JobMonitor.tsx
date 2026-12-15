@@ -83,6 +83,12 @@ export default function JobMonitor({
   const channel = job.channel?.name || config.channel;
   const channelsTotal = stats.channels_total ?? job.channels?.length ?? 0;
   const channelsDone = stats.channels_done ?? 0;
+  const isTokenDeath = Boolean(
+    job.token_death || job.interrupted_reason === "token_expired"
+  );
+  const noAccessCount =
+    job.no_access_channels ??
+    (job.channels?.filter((item) => item.status === "no_access").length || 0);
   const identityLabel =
     mode === "server"
       ? `${job.guild?.name || "server"} · ${fmt(channelsTotal)} channels`
@@ -303,6 +309,33 @@ export default function JobMonitor({
       {job.attachment_error ? (
         <div className="job-message job-message--warn" role="status">
           {job.attachment_error}
+        </div>
+      ) : null}
+
+      {isTokenDeath ? (
+        <div className="job-message job-message--error" role="alert">
+          <strong>Token invalidated mid-crawl (HTTP 401 Unauthorized)</strong>
+          <p>
+            Remaining channels were skipped immediately and completed progress
+            is saved in the checkpoint manifest. Connect a new{" "}
+            <strong>Bot Token</strong> and click <strong>Resume</strong> to
+            finish the remaining channels without duplicating messages.
+          </p>
+        </div>
+      ) : null}
+
+      {!isTokenDeath && noAccessCount > 0 ? (
+        <div className="job-message job-message--warn" role="status">
+          <strong>
+            {fmt(noAccessCount)} channel{noAccessCount === 1 ? "" : "s"} skipped
+            (no bot access · HTTP 403)
+          </strong>
+          <p>
+            Accessible channels were exported. Grant the bot{" "}
+            <em>View Channel</em> and <em>Read Message History</em> on those
+            private channels, then click <strong>Resume</strong> to include
+            them.
+          </p>
         </div>
       ) : null}
 

@@ -2,7 +2,9 @@
 /**
  * Command line interface.
  *
- * ``info`` reports where an author's messages sit; ``export`` crawls them.
+ * ``export`` crawls a channel (optionally filtered to one author) using a
+ * Bot Token (recommended) or a User Token. ``info`` reports where an author's
+ * messages sit via Discord's user-only search endpoint.
  */
 import { parseArgs } from "node:util";
 import { realpathSync } from "node:fs";
@@ -16,17 +18,27 @@ import {
   discoverAuthor,
 } from "./crawl.js";
 import { downloadExportAttachments } from "./attachments.js";
+import {
+  BOT_SETUP_DOC_PATH,
+  BOT_TOKEN_ENV,
+  TOKEN_ENV,
+  TOKEN_TYPE_ENV,
+  TokenValidationError,
+  formatDiscordErrorGuidance,
+  formatUserTokenWarning,
+  resolveTokenConfig,
+  type ResolvedTokenConfig,
+} from "./token-policy.js";
 import { humanDuration, parseDate, snowflakeAt } from "./util.js";
 import { VERSION } from "./version.js";
 
-const TOKEN_ENV = "DISCORD_TOKEN";
-
 interface CommonOptions {
   channel: string;
-  author: string;
+  author?: string;
   guild?: string;
   token?: string;
   bot: boolean;
+  userToken?: boolean;
   rate: number;
   timeout: number;
 }
@@ -43,16 +55,35 @@ interface ExportOptions extends CommonOptions {
   checkTotal: boolean;
 }
 
-function clientFor(options: CommonOptions): DiscordClient {
-  const token = options.token ?? process.env[TOKEN_ENV];
-  if (!token) {
-    throw new UsageError(`no token: pass --token or set ${TOKEN_ENV}`);
+interface ExecutionContext {
+  isBot?: boolean;
+  workdir?: string;
+}
+
+function clientFor(
+  options: CommonOptions,
+  ctx?: ExecutionContext
+): { client: DiscordClient; resolved: ResolvedTokenConfig } {
+  const resolved = resolveTokenConfig({
+    token: options.token,
+    botFlag: options.bot,
+    userTokenFlag: options.userToken,
+  });
+  if (ctx) {
+    ctx.isBot = resolved.isBot;
   }
-  return new DiscordClient(token, {
+  process.stderr.write(
+    `mode    : ${resolved.isBot ? "bot token" : "user token"} (${resolved.source})\n`
+  );
+  if (!resolved.isBot) {
+    process.stderr.write(formatUserTokenWarning());
+  }
+  const client = new DiscordClient(resolved.token, {
     rate: options.rate,
-    isBot: options.bot,
+    isBot: resolved.isBot,
     timeout: options.timeout,
   });
+  return { client, resolved };
 }
 
 class UsageError extends Error {}
@@ -67,8 +98,25 @@ function printStats(stats: CrawlStats): void {
   );
 }
 
-export async function cmdInfo(options: CommonOptions): Promise<number> {
-  const client = clientFor(options);
+export async function cmdInfo(
+  options: CommonOptions,
+  ctx?: ExecutionContext
+): Promise<number> {
+  const { client, resolved } = clientFor(options, ctx);
+  if (resolved.isBot) {
+    const authorFlag = options.author ? ` --author ${options.author}` : "";
+    process.stderr.write(
+      "info is unavailable in bot-token mode because Discord's /guilds/{id}/messages/search " +
+        "endpoint is user-only.\n" +
+        `Run export directly to scan channel history instead:\n` +
+        `  discord-messages-exporter export --bot --channel ${options.channel}${authorFlag} [--since YYYY-MM-DD] [--until YYYY-MM-DD]\n` +
+        `See ${BOT_SETUP_DOC_PATH} for bot permissions and limitations.\n`
+    );
+    return 2;
+  }
+  if (!options.author) {
+    throw new UsageError("--author is required for info");
+  }
   const channel = await client.channel(options.channel);
   const guildId = options.guild ?? (channel.guild_id ? String(channel.guild_id) : null);
   if (!guildId) {
@@ -88,18 +136,36 @@ export async function cmdInfo(options: CommonOptions): Promise<number> {
   return 0;
 }
 
-export async function cmdExport(options: ExportOptions): Promise<number> {
+export async function cmdExport(
+  options: ExportOptions,
+  ctx?: ExecutionContext
+): Promise<number> {
   if (options.downloadAttachments && options.noAttachments) {
     throw new UsageError(
       "--download-attachments cannot be used with --no-attachments"
     );
   }
-  const client = clientFor(options);
+  const { client, resolved } = clientFor(options, ctx);
   const channelId = options.channel;
-  const authorId = options.author;
+  const authorId = options.author?.trim() || null;
+  const workdir =
+    options.work ??
+    (authorId ? `./crawl_${channelId}_${authorId}` : `./crawl_${channelId}`);
+  const outPath =
+    options.out ??
+    (authorId ? `messages_${authorId}.json` : `messages_${channelId}.json`);
+  if (ctx) {
+    ctx.workdir = workdir;
+  }
+
   const channel = await client.channel(channelId);
   const guildId = options.guild ?? (channel.guild_id ? String(channel.guild_id) : null);
   if (!guildId) {
+    if (resolved.isBot) {
+      throw new UsageError(
+        `channel ${channelId} has no guild (bots cannot access user DMs); pass --guild if this is a guild channel`
+      );
+    }
     throw new UsageError(`channel ${channelId} has no guild; pass --guild`);
   }
 
@@ -111,24 +177,40 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
     if (!(err instanceof DiscordError)) throw err;
   }
 
-  const info = await discoverAuthor(client, guildId, channelId, authorId);
-  if (!info.totalResults) {
+  let loId: bigint;
+  let searchReportedTotal: number | null = null;
+
+  if (resolved.isBot) {
     process.stderr.write(
-      `no messages by ${authorId} in channel ${channelId}\n`
+      "bot mode: scanning channel history directly (Discord's /messages/search is user-only)\n"
     );
-    return 1;
+    loId = options.since
+      ? snowflakeAt(parseDate(options.since))
+      : BigInt(channelId);
+  } else if (!authorId) {
+    loId = options.since
+      ? snowflakeAt(parseDate(options.since))
+      : BigInt(channelId);
+  } else {
+    const info = await discoverAuthor(client, guildId, channelId, authorId);
+    if (!info.totalResults) {
+      process.stderr.write(
+        `no messages by ${authorId} in channel ${channelId}\n`
+      );
+      return 1;
+    }
+    searchReportedTotal = info.totalResults;
+    if (options.since) {
+      loId = snowflakeAt(parseDate(options.since));
+    } else {
+      loId = BigInt(info.firstId ?? "0");
+      process.stderr.write(
+        `first message by this author: ${info.firstTimestamp} ` +
+          `(no earlier range to scan)\n`
+      );
+    }
   }
 
-  let loId: bigint;
-  if (options.since) {
-    loId = snowflakeAt(parseDate(options.since));
-  } else {
-    loId = BigInt(info.firstId ?? "0");
-    process.stderr.write(
-      `first message by this author: ${info.firstTimestamp} ` +
-        `(no earlier range to scan)\n`
-    );
-  }
   const hiId = options.until
     ? snowflakeAt(parseDate(options.until))
     : snowflakeAt(new Date());
@@ -136,12 +218,14 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
     throw new UsageError("--until must be later than --since");
   }
 
-  const workdir = options.work ?? `./crawl_${channelId}_${authorId}`;
-  const outPath = options.out ?? `messages_${authorId}.json`;
-
+  const scopeLabel = authorId ? `author ${authorId}` : "all messages";
+  const searchSuffix =
+    searchReportedTotal !== null
+      ? `; search reports ${searchReportedTotal} messages`
+      : "";
   process.stderr.write(
-    `exporting ${authorId} from ${channel.name ?? ""} ` +
-      `(${channelId}); search reports ${info.totalResults} messages\n`
+    `exporting ${scopeLabel} from ${channel.name ?? ""} ` +
+      `(${channelId})${searchSuffix}\n`
   );
   process.stderr.write(
     `work dir ${workdir}  output ${outPath}  ` +
@@ -165,6 +249,7 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
     includeAttachments: !options.noAttachments,
     downloadAttachments: options.downloadAttachments,
     keepIds: options.checkTotal,
+    mode: authorId ? "author" : "channel",
   };
   const crawler = new Crawler(config, client, {
     progress: printStats,
@@ -189,15 +274,39 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
 
   const stats = report.stats;
   if (stats.errors.length) {
+    if (report.tokenDeath) {
+      process.stderr.write(
+        `token expired/unauthorized (HTTP ${report.tokenDeath.status}); ` +
+          `checkpoint saved at ${report.tokenDeath.checkpointPath}
+`
+      );
+    }
     process.stderr.write(
       `${stats.errors.length} range(s) failed; see ${workdir}/errors.log\n`
     );
     for (const error of stats.errors.slice(0, 5)) {
       process.stderr.write(`  ${error}\n`);
     }
-    process.stderr.write(
-      "re-run the same command to retry only the failed ranges\n"
-    );
+    const statusMatch = stats.errors
+      .map((line) => ({ line, match: /HTTP (401|403|404)\b/.exec(line) }))
+      .find((entry) => entry.match !== null);
+    if (statusMatch?.match) {
+      const guidance = formatDiscordErrorGuidance(
+        {
+          status: Number(statusMatch.match[1]),
+          body: statusMatch.line,
+          path: "",
+        },
+        { isBot: resolved.isBot, workdir }
+      );
+      if (guidance) {
+        process.stderr.write(`${guidance}\n`);
+      }
+    } else {
+      process.stderr.write(
+        "re-run the same command to retry only the failed ranges\n"
+      );
+    }
     return 3;
   }
 
@@ -244,30 +353,37 @@ export async function cmdExport(options: ExportOptions): Promise<number> {
   );
 
   if (options.checkTotal && result.ids.length) {
-    let searchTotal = 0;
-    try {
-      const window = await client.search(guildId, {
-        channelId,
-        authorId,
-        minId: loId,
-        maxId: hiId - 1n,
-      });
-      searchTotal = window.total_results ?? 0;
-    } catch (err) {
-      if (!(err instanceof DiscordError)) throw err;
-    }
-    if (searchTotal && result.total !== searchTotal) {
-      const difference = result.total - searchTotal;
+    if (resolved.isBot) {
       process.stderr.write(
-        `  note         : search reports ${searchTotal} in this window, ` +
-          `export has ${result.total} (${difference >= 0 ? "+" : ""}${difference}). ` +
-          "Search can list messages the history endpoint no longer returns, " +
-          "typically deleted ones.\n"
+        "  note         : --check-total skipped in bot mode " +
+          "(Discord's /messages/search is user-only)\n"
       );
-    } else if (searchTotal) {
-      process.stderr.write(
-        `  check        : matches search exactly (${searchTotal} messages)\n`
-      );
+    } else if (authorId) {
+      let searchTotal = 0;
+      try {
+        const window = await client.search(guildId, {
+          channelId,
+          authorId,
+          minId: loId,
+          maxId: hiId - 1n,
+        });
+        searchTotal = window.total_results ?? 0;
+      } catch (err) {
+        if (!(err instanceof DiscordError)) throw err;
+      }
+      if (searchTotal && result.total !== searchTotal) {
+        const difference = result.total - searchTotal;
+        process.stderr.write(
+          `  note         : search reports ${searchTotal} in this window, ` +
+            `export has ${result.total} (${difference >= 0 ? "+" : ""}${difference}). ` +
+            "Search can list messages the history endpoint no longer returns, " +
+            "typically deleted ones.\n"
+        );
+      } else if (searchTotal) {
+        process.stderr.write(
+          `  check        : matches search exactly (${searchTotal} messages)\n`
+        );
+      }
     }
   }
   return 0;
@@ -288,27 +404,34 @@ function numberOption(
 
 const HELP = `discord-messages-exporter
 
+Recommended (Bot Token mode — see ${BOT_SETUP_DOC_PATH}):
+  ${BOT_TOKEN_ENV}=YOUR_BOT_TOKEN discord-messages-exporter export --channel <id> [--author <id>] [options]
+  discord-messages-exporter export --bot --token YOUR_BOT_TOKEN --channel <id> [--author <id>] [options]
+
 Usage:
-  discord-messages-exporter info --channel <id> --author <id> [options]
-  discord-messages-exporter export --channel <id> --author <id> [options]
+  discord-messages-exporter export --channel <id> [--author <id>] [options]
+  discord-messages-exporter info --channel <id> --author <id> [options]   (user token only)
 
 Common options:
+  --channel <id>     channel id (required)
+  --author <id>      filter to a single author id (optional for export; required for info)
   --guild <id>       guild id (looked up from the channel if omitted)
-  --token <token>    token (default: $DISCORD_TOKEN)
-  --bot              token is a bot token
-  --rate <n>         requests per second, all workers combined (default 3)
+  --token <token>    token (default: $${BOT_TOKEN_ENV} for bot mode, else $${TOKEN_ENV})
+  --bot              treat token as a Bot Token (recommended; implied by $${BOT_TOKEN_ENV} or ${TOKEN_TYPE_ENV}=bot)
+  --user-token       explicitly run in User Token mode (not recommended — ToS / account risk)
+  --rate <n>         requests per second, all workers combined (default ${DEFAULT_RATE})
   --timeout <n>      per-request timeout in seconds (default 45)
 
 Export options:
-  --since <date>     ISO date to start from (default: author's first message)
+  --since <date>     ISO date to start from (default: channel creation in bot/channel mode, or author's first message)
   --until <date>     ISO date to stop at (default: now)
   --out <path>       output JSON path
   --work <dir>       working directory for resumable state
   --ranges <n>       id ranges to split the scan into (default 140)
-  --workers <n>      concurrent fetchers (default 4)
+  --workers <n>      concurrent fetchers (default ${DEFAULT_WORKERS})
   --no-attachments   omit attachment metadata entirely
   --download-attachments  copy attachment files next to the crawl work dir
-  --check-total      compare the exported count with search
+  --check-total      compare the exported count with search (user-token author mode only)
   --version          print the version
   --help             show this help`;
 
@@ -326,6 +449,7 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
         guild: { type: "string" },
         token: { type: "string" },
         bot: { type: "boolean" },
+        "user-token": { type: "boolean" },
         rate: { type: "string" },
         timeout: { type: "string" },
         since: { type: "string" },
@@ -358,10 +482,15 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
     process.stderr.write(`unknown command: ${command}\n${HELP}\n`);
     return 2;
   }
-  if (!values.channel || !values.author) {
-    process.stderr.write("--channel and --author are required\n");
+  if (!values.channel) {
+    process.stderr.write("--channel is required\n");
     return 2;
   }
+
+  const ctx: ExecutionContext = {
+    isBot: Boolean(values.bot),
+    workdir: values.work,
+  };
 
   try {
     const common: CommonOptions = {
@@ -370,36 +499,41 @@ export async function main(argv: string[] = process.argv.slice(2)): Promise<numb
       guild: values.guild,
       token: values.token,
       bot: Boolean(values.bot),
+      userToken: Boolean(values["user-token"]),
       rate: numberOption(values.rate, DEFAULT_RATE, "--rate"),
       timeout: numberOption(values.timeout, 45, "--timeout"),
     };
     if (command === "info") {
-      return await cmdInfo(common);
+      return await cmdInfo(common, ctx);
     }
-    return await cmdExport({
-      ...common,
-      since: values.since,
-      until: values.until,
-      out: values.out,
-      work: values.work,
-      ranges: numberOption(values.ranges, 140, "--ranges"),
-      workers: numberOption(values.workers, DEFAULT_WORKERS, "--workers"),
-      noAttachments: Boolean(values["no-attachments"]),
-      downloadAttachments: Boolean(values["download-attachments"]),
-      checkTotal: Boolean(values["check-total"]),
-    });
+    return await cmdExport(
+      {
+        ...common,
+        since: values.since,
+        until: values.until,
+        out: values.out,
+        work: values.work,
+        ranges: numberOption(values.ranges, 140, "--ranges"),
+        workers: numberOption(values.workers, DEFAULT_WORKERS, "--workers"),
+        noAttachments: Boolean(values["no-attachments"]),
+        downloadAttachments: Boolean(values["download-attachments"]),
+        checkTotal: Boolean(values["check-total"]),
+      },
+      ctx
+    );
   } catch (err) {
-    if (err instanceof UsageError) {
+    if (err instanceof UsageError || err instanceof TokenValidationError) {
       process.stderr.write(`${err.message}\n`);
       return 2;
     }
     if (err instanceof DiscordError) {
       process.stderr.write(`discord error: ${err.message}\n`);
-      if (err.status === 403 && err.body.includes("Only bots")) {
-        process.stderr.write(
-          "hint: this token is a user token, and some endpoints " +
-            "(single-message fetch) are bot-only\n"
-        );
+      const guidance = formatDiscordErrorGuidance(err, {
+        isBot: Boolean(ctx.isBot),
+        workdir: ctx.workdir,
+      });
+      if (guidance) {
+        process.stderr.write(`${guidance}\n`);
       }
       return 2;
     }

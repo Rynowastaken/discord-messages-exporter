@@ -1,13 +1,13 @@
 /**
- * Range-parallel crawl with resume support.
+ * Range-parallel crawl with resume and mid-range checkpoint support.
  *
  * Splitting the snowflake id space into contiguous ranges lets several workers
  * pull different parts of a channel at once. Ids are monotonic, so the ranges
- * tile time exactly. Completion markers under ``done/`` make a re-run resume
- * rather than restart.
+ * tile time exactly. Completion markers under ``done/`` and per-range cursor
+ * checkpoints under ``checkpoints/`` make a re-run resume cleanly across stops
+ * or token expiration (HTTP 401/403) without losing already-fetched pages.
  */
 import {
-  access,
   appendFile,
   mkdir,
   readdir,
@@ -31,6 +31,21 @@ import {
   assembleLines,
   type AssemblyResult,
 } from "./assemble.js";
+import {
+  CHECKPOINT_VERSION,
+  CheckpointError,
+  buildTokenDeathInfo,
+  isTokenDeathError,
+  loadOrCreateManifest,
+  loadRangeCheckpoints,
+  removeRangeCheckpoint,
+  updateManifestStatus,
+  writeRangeCheckpoint,
+  type CrawlManifest,
+  type CrawlStatus,
+  type RangeCheckpoint,
+  type TokenDeathInfo,
+} from "./checkpoint.js";
 import { slimMessage, type SlimMessage } from "./schema.js";
 import {
   splitRanges,
@@ -40,6 +55,7 @@ import {
 import type { ExportMode } from "./types.js";
 
 const PAGE_FLUSH_BATCH_SIZE = 1000;
+const CHECKPOINT_PAGE_INTERVAL = 10;
 const DEFAULT_STALL_THRESHOLD_MS = 30_000;
 const STALL_WARN_INTERVAL_MS = 15_000;
 
@@ -94,6 +110,7 @@ export class CrawlStats {
   elapsed = 0;
   pagesSeeded = 0;
   errors: string[] = [];
+  tokenDeath: TokenDeathInfo | null = null;
 
   get pagesPerSecond(): number {
     const fresh = this.pages - this.pagesSeeded;
@@ -105,6 +122,8 @@ export interface CrawlReport {
   stats: CrawlStats;
   assembly?: AssemblyResult | null;
   empty: boolean;
+  tokenDeath?: TokenDeathInfo | null;
+  checkpointWarnings?: string[];
 }
 
 interface WorkItem {
@@ -113,28 +132,7 @@ interface WorkItem {
   hi: bigint;
 }
 
-async function exists(path: string): Promise<boolean> {
-  try {
-    await access(path);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 const pad = (value: number): string => String(value).padStart(4, "0");
-
-interface CrawlManifest {
-  version: 1;
-  channelId: string;
-  authorId: string | null;
-  loId: string;
-  hiId: string;
-  ranges: number;
-  mode: string;
-  lineOutput: boolean;
-  includeAttachments: boolean;
-}
 
 export class Crawler {
   readonly config: CrawlConfig;
@@ -148,11 +146,18 @@ export class Crawler {
   private readonly runSignal: AbortSignal;
   private readonly pagesDir: string;
   private readonly doneDir: string;
+  private readonly checkpointsDir: string;
   private readonly errorsPath: string;
+  private manifestPath: string;
+  private manifest: CrawlManifest | null = null;
   private ranges: Array<[bigint, bigint]>;
   private readonly completedRanges = new Set<number>();
+  private rangeCheckpoints = new Map<number, RangeCheckpoint>();
+  private checkpointWarnings: string[] = [];
   private readonly stats = new CrawlStats();
   private fatal = false;
+  private fatalHttpStatus: number | null = null;
+  private tokenDeath: TokenDeathInfo | null = null;
 
   constructor(
     config: CrawlConfig,
@@ -172,7 +177,9 @@ export class Crawler {
     ]);
     this.pagesDir = join(config.workdir, "pages");
     this.doneDir = join(config.workdir, "done");
+    this.checkpointsDir = join(config.workdir, "checkpoints");
     this.errorsPath = join(config.workdir, "errors.log");
+    this.manifestPath = join(config.workdir, "crawl.json");
     this.ranges = splitRanges(
       config.loId,
       config.hiId,
@@ -182,68 +189,31 @@ export class Crawler {
   }
 
   private async prepareWorkdir(): Promise<void> {
-    await mkdir(this.config.workdir, { recursive: true });
-    const manifestPath = join(this.config.workdir, "crawl.json");
-    const manifest: CrawlManifest = {
-      version: 1,
-      channelId: this.config.channelId,
-      authorId: this.config.authorId,
-      loId: String(this.config.loId),
-      hiId: String(this.config.hiId),
-      ranges: this.config.ranges ?? 140,
-      mode: this.config.mode ?? "author",
-      lineOutput: this.config.lineOutput === true,
-      includeAttachments: this.config.includeAttachments !== false,
-    };
-    if (await exists(manifestPath)) {
-      let previous: Partial<CrawlManifest>;
-      try {
-        previous = JSON.parse(
-          await readFile(manifestPath, "utf8")
-        ) as Partial<CrawlManifest>;
-      } catch {
-        throw new AssemblyError(
-          `${manifestPath} is unreadable; use a different work directory ` +
-            "or delete it to start over"
-        );
+    const { manifest, manifestPath } = await loadOrCreateManifest(
+      this.config.workdir,
+      {
+        channelId: this.config.channelId,
+        authorId: this.config.authorId,
+        loId: this.config.loId,
+        hiId: this.config.hiId,
+        ranges: this.config.ranges ?? 140,
+        mode: this.config.mode ?? "author",
+        lineOutput: this.config.lineOutput === true,
+        includeAttachments: this.config.includeAttachments !== false,
       }
-      const same =
-        previous.version === 1 &&
-        previous.channelId === manifest.channelId &&
-        (previous.authorId ?? null) === manifest.authorId &&
-        previous.loId === manifest.loId &&
-        previous.ranges === manifest.ranges &&
-        previous.mode === manifest.mode &&
-        previous.lineOutput === manifest.lineOutput &&
-        (previous.includeAttachments ?? true) === manifest.includeAttachments;
-      if (!same) {
-        throw new AssemblyError(
-          `work directory ${this.config.workdir} belongs to a different ` +
-            "export (channel, author, start, range count, or mode changed); " +
-            "use a different work directory or delete it to start over"
-        );
-      }
-      // Preserve the original hiId partition on resume so range boundaries do not shift.
-      if (previous.hiId && previous.hiId !== manifest.hiId) {
-        let prevLo: bigint;
-        let prevHi: bigint;
-        try {
-          prevLo = BigInt(previous.loId!);
-          prevHi = BigInt(previous.hiId);
-        } catch {
-          throw new AssemblyError(
-            `${manifestPath} has an invalid range boundary; use a different work directory ` +
-              "or delete it to start over"
-          );
-        }
-        this.ranges = splitRanges(prevLo, prevHi, manifest.ranges);
-        this.stats.rangesTotal = this.ranges.length;
-      }
-      return;
+    );
+    this.manifest = manifest;
+    this.manifestPath = manifestPath;
+
+    // Preserve the original hiId partition on resume so range boundaries do not shift.
+    if (manifest.hiId !== String(this.config.hiId)) {
+      this.ranges = splitRanges(
+        BigInt(manifest.loId),
+        BigInt(manifest.hiId),
+        manifest.ranges
+      );
+      this.stats.rangesTotal = this.ranges.length;
     }
-    const tmpPath = `${manifestPath}.tmp`;
-    await writeFile(tmpPath, JSON.stringify(manifest, null, 2), "utf8");
-    await rename(tmpPath, manifestPath);
   }
 
   private donePath(index: number): string {
@@ -263,10 +233,16 @@ export class Crawler {
         toRemove.push(name);
         continue;
       }
-      const match = /^r(\d+)_.*\.json$/.exec(name);
-      if (match && !this.completedRanges.has(Number(match[1]))) {
-        toRemove.push(name);
+      const match = /^r(\d+)_(\d+)\.json$/.exec(name);
+      if (!match) continue;
+      const rangeIndex = Number(match[1]);
+      const seq = Number(match[2]);
+      if (this.completedRanges.has(rangeIndex)) continue;
+      const checkpoint = this.rangeCheckpoints.get(rangeIndex);
+      if (checkpoint && seq >= 1 && seq <= checkpoint.pagesWritten) {
+        continue;
       }
+      toRemove.push(name);
     }
     if (toRemove.length > 0) {
       await Promise.all(
@@ -289,83 +265,134 @@ export class Crawler {
   private async runRange(index: number, lo: bigint, hi: bigint): Promise<void> {
     if (this.completedRanges.has(index)) return;
 
-    let before: bigint | null = hi;
-    let pagesFetched = 0;
-    let pagesWritten = 0;
-    let matched = 0;
-    let scanned = 0;
+    const checkpoint = this.rangeCheckpoints.get(index);
+    let before: bigint = checkpoint ? BigInt(checkpoint.nextBefore) : hi;
+    let pagesFetched = checkpoint ? checkpoint.pagesFetched : 0;
+    let pagesWritten = checkpoint ? checkpoint.pagesWritten : 0;
+    let matched = checkpoint ? checkpoint.matched : 0;
+    let scanned = checkpoint ? checkpoint.scanned : 0;
     const includeAttachments = this.config.includeAttachments !== false;
     let pendingHits: SlimMessage[] = [];
-    for (;;) {
-      if (this.stopSignal.isSet() || this.fatal) return;
-      const batch: DiscordMessage[] = await this.client.messagesBefore(
-        this.config.channelId,
-        before,
-        100,
-        this.runSignal
-      );
-      if (!batch.length) break;
+    let rangeExhausted = false;
+    let completed = false;
+    let checkpointDirty = false;
+    let pagesSinceCheckpoint = 0;
 
-      let keptCount = 0;
-      let batchMatched = 0;
-      let oldest = 0n;
-      for (let i = 0; i < batch.length; i += 1) {
-        const message = batch[i];
-        const id = toSnowflake(message.id);
-        oldest = id;
-        if (id < lo) continue;
-        keptCount += 1;
-        if (
-          this.config.authorId === null ||
-          message.author?.id === this.config.authorId
-        ) {
-          pendingHits.push(slimMessage(message, { includeAttachments }));
-          batchMatched += 1;
-        }
-      }
-
-      pagesFetched += 1;
-      matched += batchMatched;
-      scanned += keptCount;
-
-      if (pendingHits.length >= PAGE_FLUSH_BATCH_SIZE) {
+    const persistPartialCheckpoint = async (): Promise<void> => {
+      if (completed || !checkpointDirty) return;
+      if (pendingHits.length > 0) {
         pagesWritten += 1;
         await this.flushPage(index, pagesWritten, pendingHits);
         pendingHits = [];
       }
-
-      this.stats.pages += 1;
-      this.stats.messagesScanned += keptCount;
-      this.stats.messagesMatched += batchMatched;
-
-      if (oldest <= lo || batch.length < 100) break;
-      before = oldest;
-    }
-
-    if (this.stopSignal.isSet() || this.fatal) return;
-    if (pendingHits.length > 0) {
-      pagesWritten += 1;
-      await this.flushPage(index, pagesWritten, pendingHits);
-      pendingHits = [];
-    }
-
-    const doneFile = this.donePath(index);
-    const doneTmp = `${doneFile}.tmp`;
-    await writeFile(
-      doneTmp,
-      JSON.stringify({
+      const nextCheckpoint: RangeCheckpoint = {
+        version: CHECKPOINT_VERSION,
         index,
         lo: String(lo),
         hi: String(hi),
-        pages: pagesFetched,
+        nextBefore: String(before),
+        pagesFetched,
+        pagesWritten,
         scanned,
         matched,
-      }),
-      "utf8"
-    );
-    await rename(doneTmp, doneFile);
-    this.completedRanges.add(index);
-    this.stats.rangesDone = this.completedRanges.size;
+        updatedAt: new Date().toISOString(),
+      };
+      await writeRangeCheckpoint(this.checkpointsDir, nextCheckpoint);
+      this.rangeCheckpoints.set(index, nextCheckpoint);
+      checkpointDirty = false;
+      pagesSinceCheckpoint = 0;
+    };
+
+    try {
+      for (;;) {
+        if (this.stopSignal.isSet() || this.fatal) break;
+        const batch: DiscordMessage[] = await this.client.messagesBefore(
+          this.config.channelId,
+          before,
+          100,
+          this.runSignal
+        );
+        if (!batch.length) {
+          rangeExhausted = true;
+          break;
+        }
+
+        let keptCount = 0;
+        let batchMatched = 0;
+        let oldest = 0n;
+        for (let i = 0; i < batch.length; i += 1) {
+          const message = batch[i];
+          const id = toSnowflake(message.id);
+          oldest = id;
+          if (id < lo) continue;
+          keptCount += 1;
+          if (
+            this.config.authorId === null ||
+            message.author?.id === this.config.authorId
+          ) {
+            pendingHits.push(slimMessage(message, { includeAttachments }));
+            batchMatched += 1;
+          }
+        }
+
+        pagesFetched += 1;
+        matched += batchMatched;
+        scanned += keptCount;
+
+        this.stats.pages += 1;
+        this.stats.messagesScanned += keptCount;
+        this.stats.messagesMatched += batchMatched;
+
+        if (oldest <= lo || batch.length < 100) {
+          rangeExhausted = true;
+          break;
+        }
+        before = oldest;
+        checkpointDirty = true;
+        pagesSinceCheckpoint += 1;
+
+        if (
+          pendingHits.length >= PAGE_FLUSH_BATCH_SIZE ||
+          pagesSinceCheckpoint >= CHECKPOINT_PAGE_INTERVAL
+        ) {
+          await persistPartialCheckpoint();
+        }
+      }
+
+      if (rangeExhausted) {
+        if (pendingHits.length > 0) {
+          pagesWritten += 1;
+          await this.flushPage(index, pagesWritten, pendingHits);
+          pendingHits = [];
+        }
+
+        const doneFile = this.donePath(index);
+        const doneTmp = `${doneFile}.tmp`;
+        await writeFile(
+          doneTmp,
+          JSON.stringify({
+            index,
+            lo: String(lo),
+            hi: String(hi),
+            pages: pagesFetched,
+            scanned,
+            matched,
+          }),
+          "utf8"
+        );
+        await rename(doneTmp, doneFile);
+        await removeRangeCheckpoint(this.checkpointsDir, index);
+        this.rangeCheckpoints.delete(index);
+        this.completedRanges.add(index);
+        this.stats.rangesDone = this.completedRanges.size;
+        completed = true;
+        checkpointDirty = false;
+      }
+    } finally {
+      if (!completed && checkpointDirty) {
+        await persistPartialCheckpoint().catch(() => {});
+      }
+    }
   }
 
   private async recordError(
@@ -394,6 +421,11 @@ export class Crawler {
         if (this.stopSignal.isSet() || this.fatal) return;
         if (err instanceof DiscordError && [401, 403, 404].includes(err.status)) {
           this.fatal = true;
+          this.fatalHttpStatus = err.status;
+          if (isTokenDeathError(err) && !this.tokenDeath) {
+            this.tokenDeath = buildTokenDeathInfo(err, this.manifestPath);
+            this.stats.tokenDeath = this.tokenDeath;
+          }
           this.fatalController.abort(err);
           await this.recordError(item.index, item.lo, item.hi, err);
           return;
@@ -404,12 +436,14 @@ export class Crawler {
   }
 
   private async seedFromMarkers(): Promise<void> {
-    let entries: string[];
+    let seededPages = 0;
+    let entries: string[] = [];
     try {
       entries = await readdir(this.doneDir);
     } catch {
-      return;
+      entries = [];
     }
+
     const tmpFiles: string[] = [];
     const doneEntries: Array<{ index: number; path: string }> = [];
     for (const name of entries) {
@@ -429,7 +463,7 @@ export class Crawler {
         tmpFiles.map((name) => rm(join(this.doneDir, name), { force: true }))
       );
     }
-    let seededPages = 0;
+
     await Promise.all(
       doneEntries.map(async ({ index, path }) => {
         try {
@@ -450,6 +484,25 @@ export class Crawler {
         }
       })
     );
+
+    const { checkpoints, warnings } = await loadRangeCheckpoints(
+      this.checkpointsDir,
+      this.pagesDir,
+      this.ranges,
+      this.completedRanges
+    );
+    this.rangeCheckpoints = checkpoints;
+    this.checkpointWarnings = warnings;
+    for (const warning of warnings) {
+      console.warn(`[crawler] ${warning}`);
+    }
+    for (const cp of checkpoints.values()) {
+      seededPages += cp.pagesFetched;
+      this.stats.pages += cp.pagesFetched;
+      this.stats.messagesScanned += cp.scanned;
+      this.stats.messagesMatched += cp.matched;
+    }
+
     this.stats.pagesSeeded = seededPages;
     this.stats.rangesDone = this.completedRanges.size;
   }
@@ -461,10 +514,29 @@ export class Crawler {
     this.progress?.(this.stats);
   }
 
+  private async persistFinalManifest(
+    status: CrawlStatus,
+    interruptedReason: string | null,
+    interruptedHttpStatus: number | null
+  ): Promise<void> {
+    if (!this.manifest) return;
+    this.manifest = await updateManifestStatus(
+      this.manifestPath,
+      this.manifest,
+      {
+        status,
+        rangesCompleted: this.completedRanges.size,
+        interruptedReason,
+        interruptedHttpStatus,
+      }
+    );
+  }
+
   async run(): Promise<CrawlReport> {
     await this.prepareWorkdir();
     await mkdir(this.pagesDir, { recursive: true });
     await mkdir(this.doneDir, { recursive: true });
+    await mkdir(this.checkpointsDir, { recursive: true });
     await this.seedFromMarkers();
     await this.cleanIncompletePages();
 
@@ -575,10 +647,26 @@ export class Crawler {
       finished = true;
       await progressTask;
     }
-    if (workerFailure) throw workerFailure;
+    if (workerFailure) {
+      await this.persistFinalManifest(
+        "failed",
+        workerFailure instanceof Error
+          ? workerFailure.message
+          : String(workerFailure),
+        this.fatalHttpStatus
+      ).catch(() => {});
+      throw workerFailure;
+    }
     this.tick(started);
 
     const report: CrawlReport = { stats: this.stats, empty: false };
+    if (this.tokenDeath) {
+      report.tokenDeath = this.tokenDeath;
+    }
+    if (this.checkpointWarnings.length > 0) {
+      report.checkpointWarnings = [...this.checkpointWarnings];
+    }
+
     const complete =
       !this.stopSignal.isSet() &&
       this.stats.errors.length === 0 &&
@@ -586,16 +674,32 @@ export class Crawler {
     if (complete) {
       if (this.stats.messagesMatched === 0) {
         report.empty = true;
+        await this.persistFinalManifest("completed", null, null);
       } else {
         try {
           report.assembly = await this.assembleOutput();
+          await this.persistFinalManifest("completed", null, null);
         } catch (err) {
+          const reason = err instanceof Error ? err.message : String(err);
+          await this.persistFinalManifest("failed", `assembly failed: ${reason}`, null);
           if (!this.config.lineOutput) throw err;
-          this.stats.errors.push(
-            `assembly failed: ${err instanceof Error ? err.message : String(err)}`
-          );
+          this.stats.errors.push(`assembly failed: ${reason}`);
         }
       }
+    } else if (this.tokenDeath) {
+      await this.persistFinalManifest(
+        "token_expired",
+        this.tokenDeath.message,
+        this.tokenDeath.status
+      );
+    } else if (this.stopSignal.isSet()) {
+      await this.persistFinalManifest("interrupted", "Stopped by user", null);
+    } else {
+      await this.persistFinalManifest(
+        "failed",
+        this.stats.errors[0] ?? "Crawl failed",
+        this.fatalHttpStatus
+      );
     }
     return report;
   }
@@ -696,4 +800,12 @@ export async function discoverAuthor(
   };
 }
 
-export { AssemblyError };
+export {
+  AssemblyError,
+  CHECKPOINT_VERSION,
+  CheckpointError,
+  type CrawlManifest,
+  type CrawlStatus,
+  type RangeCheckpoint,
+  type TokenDeathInfo,
+};

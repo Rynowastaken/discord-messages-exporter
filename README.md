@@ -4,7 +4,7 @@
 
 Export messages from Discord — one person, one channel, or an entire server — into a clean JSON file. Then open the local console to search, filter, and explore the archive without scrolling back through Discord.
 
-[**Download the latest release →**](https://github.com/Rynowastaken/discord-messages-exporter/releases/latest)
+[**Download the latest release →**](https://github.com/Rynowastaken/discord-messages-exporter/releases/latest) · [**Bot Token Setup Guide →**](docs/BOT-SETUP.md)
 
 Windows · Linux · Your archive stays on your machine
 
@@ -12,6 +12,7 @@ Windows · Linux · Your archive stays on your machine
 
 ## ✨ What you get
 
+- 🤖 **First-class Bot Token support** — officially supported Discord API path with minimal read-only permissions (`View Channel` + `Read Message History`, integer `66560`).
 - 🗂️ **Three ways to export** — one author, one channel, or every text channel in a server.
 - 🔎 **A real search engine** — full-text search plus filters for author, channel, date, and content type.
 - 🖼️ **Messages that look like messages** — markdown, custom emoji, reactions, replies, mentions, link previews, stickers, and attachments.
@@ -19,16 +20,36 @@ Windows · Linux · Your archive stays on your machine
 - 🎨 **A console you can make yours** — nine color schemes, brightness controls, and a custom background.
 - 🔒 **Local by default** — your exports, index, and settings live on your computer.
 
-## 🚀 Get started
+## 🚀 Get started (Bot Token recommended)
 
-1. **Download** the latest release for Windows or Linux.
-2. **Open the app** and connect your Discord token when prompted.
-3. **Pick a scope** — one author, a whole channel, or a server.
-4. **Start the export**, then open it in the Explorer.
+1. **Create a read-only Discord Bot** following the step-by-step [**Bot Token Setup Guide**](docs/BOT-SETUP.md) (enable **Message Content Intent** and invite with permissions integer `66560`).
+2. **Download** the latest release for Windows or Linux (or run the CLI / Web Console with Node.js 24+).
+3. **Connect your Bot Token** when prompted (tick **Bot token** in the app, or set `DISCORD_BOT_TOKEN` for the CLI).
+4. **Pick a scope** — one author, a whole channel, or a server — and **start the export**, then open it in the Explorer.
 
 The Windows build is a portable folder: unzip it and run `Discord Messages Exporter.exe`. Linux builds are available as `.deb`, `.rpm`, and AppImage.
 
 > The desktop app needs no separate Node.js install.
+
+## ⌨️ CLI quick start
+
+Bot Token mode is first-class in the CLI. Setting `DISCORD_BOT_TOKEN` automatically enables bot mode (or pass `--bot` with `--token` / `DISCORD_TOKEN`):
+
+```bash
+# Export an entire channel with a Bot Token (recommended)
+DISCORD_BOT_TOKEN=YOUR_BOT_TOKEN discord-messages-exporter export \
+  --channel 123456789012345678 \
+  --out channel.json
+
+# Export a single author within a date window
+DISCORD_BOT_TOKEN=YOUR_BOT_TOKEN discord-messages-exporter export \
+  --channel 123456789012345678 \
+  --author 987654321098765432 \
+  --since 2024-01-01 \
+  --out author.json
+```
+
+See [**docs/BOT-SETUP.md**](docs/BOT-SETUP.md) for permissions, Message Content Intent, invite URLs, and bot limitations (no user DMs, only channels the bot can access, and direct history scanning without Discord's user-only `/messages/search` endpoint).
 
 ## 🧭 Take the tour
 
@@ -79,11 +100,19 @@ npm run web:start
 - Attachment downloads are optional. When you skip them, the export keeps metadata and Discord's signed CDN links — which expire.
 - You can point the export folder anywhere you like in **Settings → Files**.
 
-> ⚠️ Automating a user account is considered self-botting under Discord's Terms of Service and can put the account at risk. Prefer a bot token where possible, and only export content you have permission to keep.
+## ⚠️ User Token Risk Warning
+
+> **Strongly recommended: use a Bot Token ([setup guide](docs/BOT-SETUP.md)).**
+>
+> Automating a personal Discord **user token** ("self-botting") may violate Discord's Terms of Service and carries serious risks:
+> - **Platform-manipulation enforcement & account suspension:** Automated user-token traffic can trigger Discord's anti-abuse enforcement even at conservative request rates, leading to immediate token invalidation, account strikes, or permanent account suspension.
+> - **Full account exposure:** A leaked user token grants complete access to your personal Discord account, including private DMs, servers, and account settings.
+>
+> Use a Bot Token (`DISCORD_BOT_TOKEN` / `--bot`) whenever possible, and only export content you have permission to keep.
 
 ## ❓ Good to know
 
-- **Large exports are fine.** Crawls are split into ranges, progress is saved, and interrupted exports resume where they stopped.
+- **Large exports are fine.** Crawls are split into ranges, progress is saved, and interrupted exports resume where they stopped — even if you need to rotate a token mid-crawl.
 - **Nothing is overwritten.** The Explorer reads exports without modifying them.
 - **Where do exports go?** Each run is written to the app data folder under `runs/<job>/messages.json`. Set an **Export folder** in **Settings → Files** to also get a copy in a named folder you choose.
 - **Imported files work too.** Already have a messages JSON? Drop it into the Explorer and it gets indexed for search and charts.

@@ -28,6 +28,7 @@ import {
   realpath,
   rename,
   stat,
+  writeFile,
 } from "node:fs/promises";
 import {
   createServer,
@@ -126,14 +127,39 @@ import {
 
 let storedToken: { token: string; isBot: boolean } | null = null;
 
-function environmentToken(): string {
-  return (process.env.DISCORD_TOKEN ?? "").trim();
+function isTruthyEnv(value: string | undefined): boolean {
+  return ["1", "true", "yes", "on"].includes((value ?? "").trim().toLowerCase());
+}
+
+/** Strip an accidental leading "Bot " prefix when a bot token is pasted/configured. */
+export function normalizeToken(raw: string, isBot: boolean): string {
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  return isBot ? trimmed.replace(/^bot\s+/i, "").trim() : trimmed;
+}
+
+function environmentBotToken(): string {
+  return normalizeToken(process.env.DISCORD_BOT_TOKEN ?? "", true);
 }
 
 function environmentTokenIsBot(): boolean {
-  return ["1", "true", "yes", "on"].includes(
-    (process.env.DISCORD_TOKEN_IS_BOT ?? "").trim().toLowerCase()
+  if (environmentBotToken()) return true;
+  if ((process.env.DISCORD_TOKEN_TYPE ?? "").trim().toLowerCase() === "bot") {
+    return true;
+  }
+  return (
+    isTruthyEnv(process.env.DISCORD_TOKEN_IS_BOT) ||
+    isTruthyEnv(process.env.DISCORD_IS_BOT) ||
+    isTruthyEnv(process.env.DISCORD_BOT)
   );
+}
+
+function environmentToken(): string {
+  const botToken = environmentBotToken();
+  if (botToken) return botToken;
+  const raw = (process.env.DISCORD_TOKEN ?? "").trim();
+  if (!raw) return "";
+  return normalizeToken(raw, environmentTokenIsBot());
 }
 
 function serverToken(): string {
@@ -380,6 +406,160 @@ interface ThroughputSample {
   pages: number;
 }
 
+export const SERVER_MANIFEST_VERSION = 1;
+export const SERVER_MANIFEST_FILENAME = "server-manifest.json";
+
+export interface ServerManifestChannel {
+  id: string;
+  name: string;
+  lo: string;
+  hi: string;
+  ranges: number;
+  range_count: number;
+  status: string;
+  ranges_done: number;
+  pages: number;
+  matched: number;
+  scanned: number;
+  output_file: string | null;
+  error?: string | null;
+}
+
+export interface ServerManifest {
+  version: 1;
+  mode: "server";
+  guildId: string;
+  guildName: string | null;
+  since: string;
+  until: string;
+  createdAt: string;
+  updatedAt: string;
+  status: string;
+  interruptedReason: string | null;
+  channels: ServerManifestChannel[];
+}
+
+export async function loadServerManifest(
+  manifestPath: string
+): Promise<ServerManifest | null> {
+  let raw: string;
+  try {
+    raw = await readFile(manifestPath, "utf8");
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return null;
+    throw new Error(
+      `Could not read ${SERVER_MANIFEST_FILENAME}: ${
+        err instanceof Error ? err.message : String(err)
+      }`
+    );
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(
+      `Corrupt ${SERVER_MANIFEST_FILENAME}: invalid JSON (${
+        err instanceof Error ? err.message : String(err)
+      })`
+    );
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(
+      `Corrupt ${SERVER_MANIFEST_FILENAME}: expected a JSON object`
+    );
+  }
+  const obj = parsed as Record<string, unknown>;
+  if (obj.version !== SERVER_MANIFEST_VERSION) {
+    throw new Error(
+      `Unsupported ${SERVER_MANIFEST_FILENAME} version: expected ${SERVER_MANIFEST_VERSION}, got ${String(obj.version)}`
+    );
+  }
+  if (obj.mode !== "server") {
+    throw new Error(
+      `Corrupt ${SERVER_MANIFEST_FILENAME}: expected mode "server", got ${String(obj.mode)}`
+    );
+  }
+  if (typeof obj.guildId !== "string" || !obj.guildId.trim()) {
+    throw new Error(
+      `Corrupt ${SERVER_MANIFEST_FILENAME}: missing guildId`
+    );
+  }
+  if (!Array.isArray(obj.channels)) {
+    throw new Error(
+      `Corrupt ${SERVER_MANIFEST_FILENAME}: channels must be an array`
+    );
+  }
+  for (let i = 0; i < obj.channels.length; i += 1) {
+    const entry = obj.channels[i] as Record<string, unknown> | null;
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+      throw new Error(
+        `Corrupt ${SERVER_MANIFEST_FILENAME}: channels[${i}] is not an object`
+      );
+    }
+    if (typeof entry.id !== "string" || !entry.id.trim()) {
+      throw new Error(
+        `Corrupt ${SERVER_MANIFEST_FILENAME}: channels[${i}] is missing id`
+      );
+    }
+    if (typeof entry.name !== "string") {
+      throw new Error(
+        `Corrupt ${SERVER_MANIFEST_FILENAME}: channels[${i}] is missing name`
+      );
+    }
+    if (typeof entry.status !== "string" || !entry.status) {
+      throw new Error(
+        `Corrupt ${SERVER_MANIFEST_FILENAME}: channels[${i}] is missing status`
+      );
+    }
+    try {
+      toSnowflake(String(entry.lo ?? ""));
+      toSnowflake(String(entry.hi ?? ""));
+    } catch {
+      throw new Error(
+        `Corrupt ${SERVER_MANIFEST_FILENAME}: channels[${i}] has invalid lo/hi bounds`
+      );
+    }
+    if (
+      !Number.isInteger(entry.ranges) ||
+      (entry.ranges as number) < 1 ||
+      !Number.isInteger(entry.range_count) ||
+      (entry.range_count as number) < 1
+    ) {
+      throw new Error(
+        `Corrupt ${SERVER_MANIFEST_FILENAME}: channels[${i}] has invalid range counts`
+      );
+    }
+  }
+  return obj as unknown as ServerManifest;
+}
+
+async function saveServerManifest(
+  manifestPath: string,
+  manifest: ServerManifest
+): Promise<void> {
+  const tmpPath = `${manifestPath}.tmp`;
+  await writeFile(tmpPath, JSON.stringify(manifest, null, 2), "utf8");
+  await rename(tmpPath, manifestPath);
+}
+
+function isUnauthorizedError(err: unknown): boolean {
+  if (err instanceof DiscordError) return err.status === 401;
+  if (Array.isArray(err)) {
+    return err.some((item) => isUnauthorizedError(item));
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\bHTTP 401\b|\b401\b.*Unauthorized/i.test(msg);
+}
+
+function isForbiddenError(err: unknown): boolean {
+  if (err instanceof DiscordError) return err.status === 403;
+  if (Array.isArray(err)) {
+    return err.some((item) => isForbiddenError(item));
+  }
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  return /\bHTTP 403\b|Missing Access|Missing Permissions/i.test(msg);
+}
+
 export class Job {
   readonly id: string;
   readonly createdAt: string;
@@ -411,6 +591,8 @@ export class Job {
   saveError: string | null = null;
   error: string | null = null;
   errors: string[] = [];
+  tokenDeath = false;
+  interruptedReason: string | null = null;
   startedAt: string | null = null;
   finishedAt: string | null = null;
   stopSignal = new StopSignal();
@@ -433,7 +615,9 @@ export class Job {
     let mode = text(payload.mode || "author").toLowerCase();
     if (!MODES.has(mode)) mode = "author";
     const selectedMode = mode as Mode;
-    const token = text(payload.token);
+    const rawToken = text(payload.token);
+    const isBot = rawToken ? Boolean(payload.is_bot ?? false) : serverTokenIsBot();
+    const token = normalizeToken(rawToken, isBot);
     this.config = {
       mode: selectedMode,
       channel: text(payload.channel),
@@ -452,7 +636,7 @@ export class Job {
       output_dir: configuredOutputDir(),
       // The server token's type is configured once; a pasted token declares
       // its own type. Never guess from the token's shape.
-      is_bot: token ? Boolean(payload.is_bot ?? false) : serverTokenIsBot(),
+      is_bot: isBot,
     };
     if (selectedMode === "server") this.config.channel = "";
     this.token = token;
@@ -701,6 +885,11 @@ export class Job {
       save_error: this.saveError,
       error: this.error,
       errors: this.errors.slice(0, 20),
+      token_death: this.tokenDeath,
+      interrupted_reason: this.interruptedReason,
+      no_access_channels: this.channels.filter(
+        (channel) => channel.status === "no_access"
+      ).length,
       output,
     };
     if (full) {
@@ -720,8 +909,9 @@ export class Job {
   resume(override?: { token?: string; isBot?: boolean }): boolean {
     if (this.running) return false;
     if (override?.token) {
-      this.token = override.token;
-      this.config.is_bot = Boolean(override.isBot ?? false);
+      const isBot = Boolean(override.isBot ?? false);
+      this.token = normalizeToken(override.token, isBot);
+      this.config.is_bot = isBot;
       this.tokenSource = "request";
     } else if (override && serverToken()) {
       this.config.is_bot = serverTokenIsBot();
@@ -732,6 +922,8 @@ export class Job {
     this.stage = "queued";
     this.error = null;
     this.errors = [];
+    this.tokenDeath = false;
+    this.interruptedReason = null;
     this.assembly = null;
     this.outputSizeBytes = null;
     this.attachmentDownload = null;
@@ -901,9 +1093,17 @@ export class Job {
       this.status = "partial";
       this.stage = "partial";
       this.errors = report.stats.errors.slice(0, 20);
-      this.error =
-        `${report.stats.errors.length} range(s) failed. Resume to retry ` +
-        "only those ranges.";
+      if (isUnauthorizedError(report.stats.errors)) {
+        this.tokenDeath = true;
+        this.interruptedReason = "token_expired";
+        this.error =
+          "Discord invalidated the token (HTTP 401 Unauthorized) mid-crawl. " +
+          "Completed range progress is saved — connect a new Bot Token and click Resume.";
+      } else {
+        this.error =
+          `${report.stats.errors.length} range(s) failed. Resume to retry ` +
+          "only those ranges.";
+      }
       return;
     }
     if (report.empty) {
@@ -1065,7 +1265,13 @@ export class Job {
     } catch (err) {
       this.status = "failed";
       this.stage = "failed";
-      if (err instanceof DiscordError) {
+      if (err instanceof DiscordError && err.status === 401) {
+        this.tokenDeath = true;
+        this.interruptedReason = "token_expired";
+        this.error =
+          "Discord rejected or revoked the token (HTTP 401 Unauthorized). " +
+          "Connect a new Bot Token and click Resume.";
+      } else if (err instanceof DiscordError) {
         this.error = `Discord error ${err.status}: ${err.body.slice(0, 300)}`;
       } else if (err instanceof Error) {
         this.error = err.message || err.name;
@@ -1106,50 +1312,80 @@ export class Job {
     if (this.checkStop()) return;
 
     const guildId = this.guild?.id ?? "";
-    const info = await discoverAuthor(
-      client,
-      guildId,
-      this.config.channel,
-      this.config.author
-    );
-    this.info = authorInfoPayload(info);
-    try {
-      const latest = await client.search(guildId, {
-        channelId: this.config.channel,
-        authorId: this.config.author,
-        sortOrder: "desc",
-      });
-      const user = latest.messages?.[0]?.[0]?.author;
-      this.author = user
-        ? {
-            id: user.id ?? null,
-            username: user.username ?? null,
-            global_name: user.global_name ?? null,
-          }
-        : { id: this.config.author, username: null, global_name: null };
-    } catch (err) {
-      if (!(err instanceof DiscordError)) throw err;
+    let loId: bigint;
+    let hiId: bigint;
+    let ranges: number | undefined;
+
+    if (this.config.is_bot) {
+      // Discord's /messages/search endpoint is user-only. In bot mode, fall
+      // back to channel-snowflake bounds and filter messages by authorId locally.
+      this.info = {
+        total_results: null,
+        first_timestamp: null,
+        first_id: null,
+        last_timestamp: null,
+        last_id: null,
+        note: "Message search counts are unavailable for bot tokens; crawling the channel window directly.",
+      };
       this.author = {
         id: this.config.author,
         username: null,
         global_name: null,
       };
-    }
-    if (this.checkStop()) return;
+      [loId, hiId] = this.bounds(this.config.channel);
+      if (hiId <= loId) {
+        this.status = "empty";
+        this.stage = "empty";
+        this.error = "The selected window is empty.";
+        return;
+      }
+      ranges = this.rangeCount(loId, hiId);
+    } else {
+      const info = await discoverAuthor(
+        client,
+        guildId,
+        this.config.channel,
+        this.config.author
+      );
+      this.info = authorInfoPayload(info);
+      try {
+        const latest = await client.search(guildId, {
+          channelId: this.config.channel,
+          authorId: this.config.author,
+          sortOrder: "desc",
+        });
+        const user = latest.messages?.[0]?.[0]?.author;
+        this.author = user
+          ? {
+              id: user.id ?? null,
+              username: user.username ?? null,
+              global_name: user.global_name ?? null,
+            }
+          : { id: this.config.author, username: null, global_name: null };
+      } catch (err) {
+        if (!(err instanceof DiscordError)) throw err;
+        this.author = {
+          id: this.config.author,
+          username: null,
+          global_name: null,
+        };
+      }
+      if (this.checkStop()) return;
 
-    if (!info.totalResults) {
-      this.status = "empty";
-      this.stage = "empty";
-      this.error = `No messages by ${this.config.author} in this channel.`;
-      return;
-    }
+      if (!info.totalResults) {
+        this.status = "empty";
+        this.stage = "empty";
+        this.error = `No messages by ${this.config.author} in this channel.`;
+        return;
+      }
 
-    const loId = this.config.since
-      ? snowflakeAt(parseDate(this.config.since))
-      : BigInt(info.firstId ?? "0");
-    const hiId = this.config.until
-      ? snowflakeAt(parseDate(this.config.until))
-      : snowflakeAt(new Date());
+      loId = this.config.since
+        ? snowflakeAt(parseDate(this.config.since))
+        : BigInt(info.firstId ?? "0");
+      hiId = this.config.until
+        ? snowflakeAt(parseDate(this.config.until))
+        : snowflakeAt(new Date());
+    }
 
     await mkdir(this.jobDir, { recursive: true });
     const config = this.crawlConfig({
@@ -1159,6 +1395,7 @@ export class Job {
       workdir: this.workdir,
       outPath: this.outPath,
       channelName: channel.name ?? null,
+      ranges,
     });
     this.status = "running";
     this.stage = "crawling";
@@ -1213,13 +1450,25 @@ export class Job {
 
   private async runServer(client: DiscordClient): Promise<void> {
     const guildId = this.config.server;
+    await mkdir(this.workdir, { recursive: true });
+    const manifestPath = join(this.workdir, SERVER_MANIFEST_FILENAME);
+
+    // Load and validate any existing checkpoint manifest before touching Discord.
+    const existingManifest = await loadServerManifest(manifestPath);
+    const priorByChannelId = new Map<string, ServerManifestChannel>();
+    if (existingManifest && existingManifest.guildId === guildId) {
+      for (const entry of existingManifest.channels) {
+        priorByChannelId.set(entry.id, entry);
+      }
+    }
+
     const guild: DiscordGuild = await client.guild(guildId);
     const channels = textChannels(await client.guildChannels(guildId));
     this.guild = { id: guildId, name: guild.name ?? null };
     this.channel = null;
     this.author = null;
     if (this.checkStop()) return;
-    if (!channels.length) {
+    if (!channels.length && !priorByChannelId.size) {
       this.status = "empty";
       this.stage = "empty";
       this.error = "No text channels were visible in this server.";
@@ -1234,7 +1483,34 @@ export class Job {
       : snowflakeAt(new Date());
 
     const plans: ChannelPlan[] = [];
+    const seenIds = new Set<string>();
+    const skippedCompleted = new Set<string>();
+    const channelErrors = new Map<string, string | null>();
+    const outputs: string[] = [];
+
+    // First preserve channel order from any prior manifest so completed channels
+    // and in-progress range bounds survive token swaps intact.
+    if (existingManifest && existingManifest.guildId === guildId) {
+      const liveNames = new Map(channels.map((c) => [c.id, c.name]));
+      for (const saved of existingManifest.channels) {
+        seenIds.add(saved.id);
+        const name = liveNames.get(saved.id) ?? saved.name;
+        const loId = toSnowflake(saved.lo);
+        const hiId = toSnowflake(saved.hi);
+        plans.push({
+          id: saved.id,
+          name,
+          lo: loId,
+          hi: hiId,
+          ranges: saved.ranges,
+          range_count: saved.range_count,
+        });
+      }
+    }
+
     for (const channel of channels) {
+      if (seenIds.has(channel.id)) continue;
+      seenIds.add(channel.id);
       let channelId: bigint;
       try {
         channelId = toSnowflake(channel.id);
@@ -1261,6 +1537,7 @@ export class Job {
         range_count: rangeCount,
       });
     }
+
     if (!plans.length) {
       this.status = "empty";
       this.stage = "empty";
@@ -1268,33 +1545,126 @@ export class Job {
       return;
     }
 
-    this.channels = plans.map((plan) => ({
-      id: plan.id,
-      name: plan.name,
-      status: "pending",
-      ranges_total: plan.ranges,
-      ranges_done: 0,
-      pages: 0,
-      matched: 0,
-      scanned: 0,
-    }));
+    this.finalChannels = new Set();
+    this.channels = [];
+    for (const plan of plans) {
+      const prior = priorByChannelId.get(plan.id);
+      const outPath = join(this.channelWorkdir(plan.id), "messages.jsonl");
+      let reusedDone = false;
+      if (prior && prior.status === "done") {
+        try {
+          await access(outPath);
+          reusedDone = true;
+        } catch {
+          reusedDone = false;
+        }
+      }
+      if (reusedDone && prior) {
+        skippedCompleted.add(plan.id);
+        this.finalChannels.add(plan.id);
+        outputs.push(outPath);
+        this.channels.push({
+          id: plan.id,
+          name: plan.name,
+          status: "done",
+          ranges_total: plan.ranges,
+          ranges_done: prior.ranges_done,
+          pages: prior.pages,
+          matched: prior.matched,
+          scanned: prior.scanned,
+        });
+      } else if (prior && prior.status === "empty") {
+        skippedCompleted.add(plan.id);
+        this.finalChannels.add(plan.id);
+        this.channels.push({
+          id: plan.id,
+          name: plan.name,
+          status: "empty",
+          ranges_total: plan.ranges,
+          ranges_done: prior.ranges_done,
+          pages: prior.pages,
+          matched: prior.matched,
+          scanned: prior.scanned,
+        });
+      } else {
+        this.channels.push({
+          id: plan.id,
+          name: plan.name,
+          status: "pending",
+          ranges_total: plan.ranges,
+          ranges_done: 0,
+          pages: 0,
+          matched: 0,
+          scanned: 0,
+        });
+      }
+    }
+
+    const manifestCreatedAt = existingManifest?.createdAt ?? nowIso();
+    const persistManifest = async (
+      status: string,
+      interruptedReason: string | null = null
+    ): Promise<void> => {
+      const manifest: ServerManifest = {
+        version: SERVER_MANIFEST_VERSION,
+        mode: "server",
+        guildId,
+        guildName: this.guild?.name ?? null,
+        since: this.config.since,
+        until: this.config.until,
+        createdAt: manifestCreatedAt,
+        updatedAt: nowIso(),
+        status,
+        interruptedReason,
+        channels: plans.map((plan, idx) => {
+          const ch = this.channels[idx];
+          const outFile =
+            ch.status === "done"
+              ? join(this.channelWorkdir(plan.id), "messages.jsonl")
+              : null;
+          return {
+            id: plan.id,
+            name: plan.name,
+            lo: String(plan.lo),
+            hi: String(plan.hi),
+            ranges: plan.ranges,
+            range_count: plan.range_count,
+            status: ch.status,
+            ranges_done: ch.ranges_done,
+            pages: ch.pages,
+            matched: ch.matched,
+            scanned: ch.scanned,
+            output_file: outFile,
+            error: channelErrors.get(plan.id) ?? null,
+          };
+        }),
+      };
+      await saveServerManifest(manifestPath, manifest);
+    };
+
     this.plannedRanges = plans.reduce((sum, plan) => sum + plan.ranges, 0);
     console.log(
-      `[job ${this.id}] planned ${plans.length} channels · ${this.plannedRanges} ranges`
+      `[job ${this.id}] planned ${plans.length} channels · ${this.plannedRanges} ranges` +
+        (skippedCompleted.size
+          ? ` (${skippedCompleted.size} already completed from checkpoint)`
+          : "")
     );
-    this.finalChannels = new Set();
     this.runStarted = performance.now();
     const initial = await this.computeMulti();
     this.runStartPages = initial.pages;
     this.status = "running";
     this.stage = "crawling";
+    await persistManifest("running", null);
     await this.refreshMulti();
 
-    const outputs: string[] = [];
     const failures: string[] = [];
+    const noAccessChannels: string[] = [];
+    let tokenDeathTriggered = false;
+
     for (let index = 0; index < plans.length; index += 1) {
       const plan = plans[index];
       const channel = this.channels[index];
+      if (skippedCompleted.has(channel.id)) continue;
       if (this.stopSignal.isSet()) break;
       channel.status = "running";
       await this.refreshMulti();
@@ -1321,37 +1691,110 @@ export class Job {
       try {
         report = await crawler.run();
       } catch (err) {
-        // One channel must not sink the run.
         const detail = err instanceof Error ? err.message : String(err);
+        if (isUnauthorizedError(err)) {
+          tokenDeathTriggered = true;
+          this.tokenDeath = true;
+          this.interruptedReason = "token_expired";
+          channel.status = "token_expired";
+          channelErrors.set(channel.id, detail);
+          failures.push(`#${channel.name}: token invalidated (HTTP 401)`);
+          this.errors = failures.slice(0, 20);
+          console.error(
+            `[job ${this.id}] #${channel.name}: HTTP 401 token death — stopping server crawl immediately`
+          );
+          await this.refreshMulti();
+          await persistManifest("token_expired", "token_expired");
+          break;
+        }
+        if (this.config.is_bot && isForbiddenError(err)) {
+          channel.status = "no_access";
+          channelErrors.set(channel.id, detail);
+          noAccessChannels.push(`#${channel.name}`);
+          failures.push(`#${channel.name}: no bot access (HTTP 403)`);
+          this.errors = failures.slice(0, 20);
+          this.finalChannels.add(channel.id);
+          console.warn(
+            `[job ${this.id}] #${channel.name}: skipped (no_access / HTTP 403)`
+          );
+          await this.refreshMulti();
+          await persistManifest("running", null);
+          continue;
+        }
+        // One channel must not sink the run.
         channel.status = "failed";
+        channelErrors.set(channel.id, detail);
         failures.push(`#${channel.name}: ${detail}`);
         this.errors = failures.slice(0, 20);
         this.finalChannels.add(channel.id);
         console.error(`[job ${this.id}] #${channel.name}: failed · ${detail}`);
         await this.refreshMulti();
+        await persistManifest("running", null);
         continue;
       }
       if (this.stopSignal.isSet()) {
         channel.status = "stopped";
+        await persistManifest("stopped", "user_stopped");
         break;
       }
       channel.scanned = report.stats.messagesScanned;
       channel.ranges_done = report.stats.rangesDone;
       channel.pages = report.stats.pages;
       channel.matched = report.stats.messagesMatched;
-      this.finalChannels.add(channel.id);
+
       if (report.stats.errors.length) {
-        channel.status = "failed";
-        failures.push(
-          `#${channel.name}: ${report.stats.errors.length} range(s) failed`
-        );
+        if (isUnauthorizedError(report.stats.errors)) {
+          tokenDeathTriggered = true;
+          this.tokenDeath = true;
+          this.interruptedReason = "token_expired";
+          channel.status = "token_expired";
+          channelErrors.set(channel.id, report.stats.errors[0] ?? "HTTP 401");
+          failures.push(
+            `#${channel.name}: token invalidated (HTTP 401 Unauthorized)`
+          );
+          this.errors = failures.slice(0, 20);
+          console.error(
+            `[job ${this.id}] #${channel.name}: HTTP 401 token death — stopping server crawl immediately`
+          );
+          await this.refreshMulti();
+          await persistManifest("token_expired", "token_expired");
+          break;
+        }
+        this.finalChannels.add(channel.id);
+        if (this.config.is_bot && isForbiddenError(report.stats.errors)) {
+          channel.status = "no_access";
+          channelErrors.set(
+            channel.id,
+            report.stats.errors[0] ?? "HTTP 403 Missing Access"
+          );
+          noAccessChannels.push(`#${channel.name}`);
+          failures.push(
+            `#${channel.name}: no bot access (HTTP 403 Missing Access)`
+          );
+        } else {
+          channel.status = "failed";
+          channelErrors.set(
+            channel.id,
+            report.stats.errors[0] ??
+              `${report.stats.errors.length} range(s) failed`
+          );
+          failures.push(
+            `#${channel.name}: ${report.stats.errors.length} range(s) failed`
+          );
+        }
       } else if (report.empty) {
+        this.finalChannels.add(channel.id);
         channel.status = "empty";
+        channelErrors.set(channel.id, null);
       } else if (report.assembly) {
+        this.finalChannels.add(channel.id);
         channel.status = "done";
+        channelErrors.set(channel.id, null);
         outputs.push(outPath);
       } else {
+        this.finalChannels.add(channel.id);
         channel.status = "failed";
+        channelErrors.set(channel.id, "no assembly result");
         failures.push(`#${channel.name}: no assembly result`);
       }
       this.errors = failures.slice(0, 20);
@@ -1359,25 +1802,103 @@ export class Job {
         `[job ${this.id}] #${channel.name}: ${channel.status} · ${channel.matched} matched · ${channel.pages} pages`
       );
       await this.refreshMulti();
+      await persistManifest("running", null);
     }
 
     if (this.stopSignal.isSet()) {
       this.status = "stopped";
       this.stage = "stopped";
+      this.interruptedReason = "user_stopped";
       this.error =
         "Stopped. Progress is kept; resume to fetch only the missing ranges.";
-      return;
-    }
-    if (!outputs.length) {
-      this.status = failures.length ? "failed" : "empty";
-      this.stage = this.status;
-      this.error = failures.length
-        ? failures[0]
-        : "No messages were found in this server's text channels.";
+      await persistManifest("stopped", "user_stopped");
       return;
     }
 
-    const metadata: Json = {
+    if (tokenDeathTriggered) {
+      if (outputs.length) {
+        const metadata = this.buildServerMetadata(plans.length, client);
+        console.log(
+          `[job ${this.id}] token died — merging ${outputs.length} already-completed channel stream(s)`
+        );
+        const result = await mergeLines(outputs, this.outPath, metadata);
+        this.recordAssembly(result);
+        await this.refreshMulti();
+        await this.saveExportCopy();
+        this.status = "partial";
+        this.stage = "partial";
+      } else {
+        this.status = "stopped";
+        this.stage = "stopped";
+      }
+      this.error =
+        "Discord invalidated the token (HTTP 401 Unauthorized) mid-crawl. " +
+        "Remaining channels were skipped to avoid cascading failures, and progress is saved in server-manifest.json. " +
+        "Connect a new Bot Token and click Resume to continue.";
+      await persistManifest(this.status, "token_expired");
+      return;
+    }
+
+    if (!outputs.length) {
+      this.status = failures.length ? "failed" : "empty";
+      this.stage = this.status;
+      if (noAccessChannels.length && noAccessChannels.length === failures.length) {
+        this.error =
+          `Bot lacks View Channel / Read Message History access in all ${noAccessChannels.length} channel(s) (HTTP 403). ` +
+          "Update bot permissions and click Resume.";
+      } else {
+        this.error = failures.length
+          ? failures[0]
+          : "No messages were found in this server's text channels.";
+      }
+      await persistManifest(this.status, null);
+      return;
+    }
+
+    const metadata = this.buildServerMetadata(plans.length, client);
+    console.log(
+      `[job ${this.id}] merging ${outputs.length} channel stream(s)` +
+        (client.rateLimited > 0
+          ? ` (rate-limited ${client.rateLimited} times)`
+          : "")
+    );
+    const result = await mergeLines(outputs, this.outPath, metadata);
+    console.log(
+      `[job ${this.id}] merged ${result.total} messages (${result.sizeBytes} bytes)`
+    );
+    this.recordAssembly(result);
+    await this.refreshMulti();
+    if (!(await this.archiveAttachments())) {
+      await persistManifest("stopped", "user_stopped");
+      return;
+    }
+    await this.saveExportCopy();
+    if (failures.length) {
+      this.status = "partial";
+      this.stage = "partial";
+      const otherFailures = failures.length - noAccessChannels.length;
+      if (noAccessChannels.length > 0 && otherFailures === 0) {
+        this.error =
+          `${noAccessChannels.length} channel(s) skipped (no bot access / HTTP 403 Missing Permissions). ` +
+          "All accessible channels were exported; grant permissions and click Resume to include the rest.";
+      } else if (noAccessChannels.length > 0) {
+        this.error =
+          `${otherFailures} channel(s) failed and ${noAccessChannels.length} channel(s) skipped (no bot access). ` +
+          "The export contains the channels that finished; resume to retry the rest.";
+      } else {
+        this.error =
+          `${failures.length} channel(s) failed. The export contains the ` +
+          "channels that finished; resume to retry the rest.";
+      }
+    } else {
+      this.status = "done";
+      this.stage = "done";
+    }
+    await persistManifest(this.status, null);
+  }
+
+  private buildServerMetadata(channelCount: number, _client: DiscordClient): Json {
+    return {
       mode: "server",
       guild: this.guild,
       channels: this.channels.map((channel) => ({
@@ -1400,33 +1921,9 @@ export class Job {
         ranges: this.config.ranges,
         workers: this.config.workers,
         pace_requests_per_second: this.config.rate,
-        channels: plans.length,
+        channels: channelCount,
       },
     };
-    console.log(
-      `[job ${this.id}] merging ${outputs.length} channel stream(s)` +
-        (client.rateLimited > 0
-          ? ` (rate-limited ${client.rateLimited} times)`
-          : "")
-    );
-    const result = await mergeLines(outputs, this.outPath, metadata);
-    console.log(
-      `[job ${this.id}] merged ${result.total} messages (${result.sizeBytes} bytes)`
-    );
-    this.recordAssembly(result);
-    await this.refreshMulti();
-    if (!(await this.archiveAttachments())) return;
-    await this.saveExportCopy();
-    if (failures.length) {
-      this.status = "partial";
-      this.stage = "partial";
-      this.error =
-        `${failures.length} channel(s) failed. The export contains the ` +
-        "channels that finished; resume to retry the rest.";
-    } else {
-      this.status = "done";
-      this.stage = "done";
-    }
   }
 }
 
@@ -2008,10 +2505,14 @@ function suppliedToken(body: BrowserBody): {
   isBot: boolean;
   supplied: boolean;
 } {
-  const supplied = text(body.token);
+  const rawSupplied = text(body.token);
+  const isBot = rawSupplied
+    ? Boolean(body.is_bot ?? false)
+    : serverTokenIsBot();
+  const supplied = normalizeToken(rawSupplied, isBot);
   return {
     token: supplied || serverToken(),
-    isBot: supplied ? Boolean(body.is_bot ?? false) : serverTokenIsBot(),
+    isBot,
     supplied: Boolean(supplied),
   };
 }
@@ -2247,10 +2748,14 @@ async function handleInfo(
   }
   try {
     const client = createClient(token, { rate: 1.5, isBot });
+    const botSearchNote =
+      "Message search counts are unavailable for bot tokens; exports scan the channel window directly.";
     if (mode === "server") {
       const guild = await client.guild(serverId);
       const channels = textChannels(await client.guildChannels(serverId));
-      const messageCount = await lookupMessageCount(client, serverId);
+      const messageCount = isBot
+        ? { total_results: null, note: botSearchNote }
+        : await lookupMessageCount(client, serverId);
       sendJson(res, {
         mode,
         guild: { id: serverId, name: guild.name ?? null },
@@ -2272,9 +2777,11 @@ async function handleInfo(
       }
     }
     if (mode === "channel") {
-      const info = guildId
-        ? await lookupMessageCount(client, guildId, channelId)
-        : null;
+      const info = isBot
+        ? { total_results: null, note: botSearchNote }
+        : guildId
+          ? await lookupMessageCount(client, guildId, channelId)
+          : null;
       sendJson(res, {
         mode,
         channel: { id: channelId, name: channel.name ?? null },
@@ -2284,12 +2791,30 @@ async function handleInfo(
       return;
     }
 
-    const info = await discoverAuthor(client, guildId, channelId, authorId);
     const author: Json = {
       id: authorId,
       username: null,
       global_name: null,
     };
+    if (isBot) {
+      sendJson(res, {
+        mode,
+        channel: { id: channelId, name: channel.name ?? null },
+        guild: { id: guildId, name: guildName },
+        author,
+        info: {
+          total_results: null,
+          first_timestamp: null,
+          first_id: null,
+          last_timestamp: null,
+          last_id: null,
+          note: botSearchNote,
+        },
+      });
+      return;
+    }
+
+    const info = await discoverAuthor(client, guildId, channelId, authorId);
     try {
       const latest = await client.search(guildId, {
         channelId,
@@ -2617,8 +3142,8 @@ async function handleSetToken(
     return;
   }
   const body = (await readJson(req)) as BrowserBody;
-  const token = text(body.token);
   const isBot = Boolean(body.is_bot ?? false);
+  const token = normalizeToken(text(body.token), isBot);
   const remember = Boolean(body.remember ?? false);
   if (!token) {
     apiError(res, "a Discord token is required", 400);
@@ -3611,12 +4136,13 @@ async function handle(
         }
         if (parts.length === 4 && parts[3] === "resume") {
           const body = (await readJson(req)) as BrowserBody;
-          const token = text(body.token);
+          const isBot = Boolean(body.is_bot ?? false);
+          const token = normalizeToken(text(body.token), isBot);
           if (!(token || job.token || serverToken())) {
             apiError(res, "a Discord token is required to resume this job", 400);
             return;
           }
-          if (!job.resume({ token, isBot: Boolean(body.is_bot ?? false) })) {
+          if (!job.resume({ token, isBot })) {
             apiError(res, "job is still running", 409);
             return;
           }
@@ -3670,8 +4196,10 @@ Options:
   --help            show this help
 
 Environment:
+  DISCORD_BOT_TOKEN       recommended bot token (automatically treated as is_bot=true)
   DISCORD_TOKEN           token used when a job does not supply one
-  DISCORD_TOKEN_IS_BOT    set to 1 when DISCORD_TOKEN is a bot token`;
+  DISCORD_TOKEN_IS_BOT    set to 1 when DISCORD_TOKEN is a bot token (or DISCORD_TOKEN_TYPE=bot)
+  DISCORD_IS_BOT          alias for DISCORD_TOKEN_IS_BOT (also DISCORD_BOT=1)`;
 
 export function createApp(options: { bindHost?: string } = {}): Server {
   const enforceLoopbackHost = LOOPBACK_HOSTS.has(

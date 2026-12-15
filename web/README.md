@@ -26,10 +26,10 @@ npm run web:start
 
 Open <http://127.0.0.1:8788>. `web:start` builds the exporter and the frontend,
 then serves `dist/web/server.js`. To run an already-built checkout without
-rebuilding:
+rebuilding using a **Bot Token (recommended — see [../docs/BOT-SETUP.md](../docs/BOT-SETUP.md))**:
 
 ```bash
-DISCORD_TOKEN=… node dist/web/server.js
+DISCORD_TOKEN=YOUR_BOT_TOKEN DISCORD_TOKEN_IS_BOT=1 node dist/web/server.js
 ```
 
 The server binds to `127.0.0.1` by default. If you expose it, put it behind an
@@ -83,15 +83,23 @@ memory. `DISCORD_TOKEN` takes precedence. The browser never stores the token in
 The console calls `GET /api/token` to resolve the credential source and
 `POST /api/me` once to resolve the token's own Discord user, then shows
 `good evening, <display name>` with `Signed in as @username · bot/user`.
-When the server provides the token, configure its type once:
+When the server provides a Bot Token, configure its type once:
 
 ```bash
-DISCORD_TOKEN=… DISCORD_TOKEN_IS_BOT=1 node dist/web/server.js
+DISCORD_TOKEN=YOUR_BOT_TOKEN DISCORD_TOKEN_IS_BOT=1 node dist/web/server.js
 ```
 
-Tick **Bot token** in Settings for a pasted bot token. User tokens are
-self-botting and carry the risks described in the main README; prefer a bot
-token.
+Tick **Bot token** in Settings when pasting a bot token in the UI. For minimal
+permissions (`View Channel` + `Read Message History`, integer `66560`),
+**Message Content Intent**, and bot limitations (no DMs, only channels the bot
+can access, no `/messages/search`), see [../docs/BOT-SETUP.md](../docs/BOT-SETUP.md).
+
+> **⚠️ User Token Risk Warning:** Automating a personal Discord user token
+> ("self-botting") may violate Discord's Terms of Service, can trigger
+> platform-manipulation enforcement (token invalidation, account strikes, or
+> permanent account suspension) even at low request rates, and exposes full
+> access to your personal account if leaked. Prefer a **Bot Token** whenever
+> possible.
 
 ## Development
 

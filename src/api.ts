@@ -29,10 +29,10 @@ const MAX_SEARCH_INDEX_RETRIES = 40;
 const MAX_BUCKET_WAIT_MS = 5_000;
 const MAX_HEADER_RESET_MS = 60_000;
 const MIN_WINDOW_MS = 20;
-const BUCKET_RESET_PAD_MS = 50;
-const BUCKET_TARGET_UTILIZATION = 0.85;
-const BUCKET_PACING_JITTER_FRAC = 0.15;
-const BUCKET_RESERVE_THRESHOLD = 5;
+const BUCKET_RESET_PAD_MS = 25;
+const BUCKET_TARGET_UTILIZATION = 0.94;
+const BUCKET_PACING_JITTER_FRAC = 0.06;
+const BUCKET_RESERVE_THRESHOLD = 10;
 const TIGHT_BUCKET_RATE_THRESHOLD = 1.5;
 
 export interface DiscordUser {
@@ -373,7 +373,9 @@ export class RateLimiter {
           this.jitterFraction > 0
             ? 1 + (this.random() * 2 - 1) * this.jitterFraction
             : 1;
-        this.next = Math.max(this.next, now + baseInterval * jitterScale);
+        const maxDriftCompensation = Math.min(50, baseInterval * 0.25);
+        const anchor = Math.max(this.next, now - maxDriftCompensation);
+        this.next = Math.max(this.next, anchor + baseInterval * jitterScale);
         return;
       }
     } finally {
@@ -725,7 +727,6 @@ export class DiscordClient {
   private readonly maxRetries: number;
   private readonly maxSearchIndexRetries = MAX_SEARCH_INDEX_RETRIES;
   private readonly userAgent: string;
-  private readonly ceilingRate: number;
   private readonly limiter: RateLimiter;
   private readonly concurrency: AdaptiveConcurrencyController;
   private readonly routeToBucket = new Map<string, string>();
@@ -744,19 +745,23 @@ export class DiscordClient {
       options.userAgent ?? (options.isBot ? BOT_USER_AGENT : DEFAULT_USER_AGENT);
 
     const ceilingRate = options.rate ?? DEFAULT_RATE;
-    this.ceilingRate = ceilingRate;
     const initialRate =
       options.initialRate ??
-      (ceilingRate <= 50 ? Math.min(ceilingRate, 1.5) : ceilingRate);
+      (ceilingRate <= 50
+        ? Math.min(
+            ceilingRate,
+            Math.min(5, Math.max(1.5, Number((ceilingRate * 0.7).toFixed(2))))
+          )
+        : ceilingRate);
     const minRate =
       options.minRate ?? Math.min(ceilingRate, 0.4);
     this.limiter = new RateLimiter(ceilingRate, {
       initialRate,
       minRate,
       decreaseFactor: options.decreaseFactor ?? 0.5,
-      additiveIncrease: options.additiveIncrease ?? 0.1,
-      recoveryStreak: options.recoveryStreak ?? 40,
-      jitterFraction: options.jitterFraction ?? 0.2,
+      additiveIncrease: options.additiveIncrease ?? 0.25,
+      recoveryStreak: options.recoveryStreak ?? 10,
+      jitterFraction: options.jitterFraction ?? 0.1,
     });
 
     const maxConcurrency =
@@ -769,7 +774,7 @@ export class DiscordClient {
       initialConcurrency,
       minConcurrency: 1,
       decreaseFactor: 0.5,
-      recoveryStreak: options.concurrencyRecoveryStreak ?? 30,
+      recoveryStreak: options.concurrencyRecoveryStreak ?? 10,
       pressureDebounceMs: 1_500,
     });
   }
@@ -874,12 +879,7 @@ export class DiscordClient {
 
   private routeConcurrencyCap(bucket: BucketState): number {
     if (bucket.headerless) {
-      return Math.max(
-        1,
-        this.ceilingRate > 50
-          ? this.concurrency.currentLimit
-          : Math.min(2, this.concurrency.currentLimit)
-      );
+      return Math.max(1, this.concurrency.currentLimit);
     }
     return this.effectiveBucketRemaining(bucket);
   }
@@ -990,15 +990,21 @@ export class DiscordClient {
 
       // Hold zero permits and zero bucket reservations while sleeping on cooldowns
       // or proactive per-bucket spacing.
-      let waitMs = this.globalResetAt - now;
+      let cooldownWaitMs = this.globalResetAt - now;
       if (effectiveRemaining <= 0 && bucket.resetAt > now) {
-        waitMs = Math.max(waitMs, bucket.resetAt - now);
+        cooldownWaitMs = Math.max(cooldownWaitMs, bucket.resetAt - now);
       }
-      if (!bucket.headerless && bucket.nextAllowedAt > now) {
-        waitMs = Math.max(waitMs, bucket.nextAllowedAt - now);
-      }
+      const pacingWaitMs =
+        !bucket.headerless && bucket.nextAllowedAt > now
+          ? bucket.nextAllowedAt - now
+          : 0;
+      const waitMs = Math.max(cooldownWaitMs, pacingWaitMs);
       if (waitMs > 0) {
-        await sleep(waitMs + this.wakeupJitter(waitMs), signal);
+        // Apply wakeup jitter on cooldown releases to prevent thundering herd;
+        // proactive nextAllowedAt already includes BUCKET_PACING_JITTER_FRAC.
+        const sleepMs =
+          cooldownWaitMs > 0 ? waitMs + this.wakeupJitter(waitMs) : waitMs;
+        await sleep(sleepMs, signal);
         continue;
       }
 

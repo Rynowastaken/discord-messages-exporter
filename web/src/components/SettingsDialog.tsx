@@ -7,6 +7,7 @@ import type {
   SyntheticEvent,
 } from "react";
 import {
+  AlertTriangle,
   CalendarDays,
   Download,
   FileOutput,
@@ -543,9 +544,12 @@ export default function SettingsDialog({
           </div>
           {serverToken ? (
             <p className="settings-hint">
-              Using the server&apos;s DISCORD_TOKEN
-              {serverTokenIsBot ? " (bot token)" : " (user token)"}. Change it on
-              the server; the token itself is never sent to the browser.
+              Using the server&apos;s{" "}
+              {serverTokenIsBot
+                ? "DISCORD_BOT_TOKEN / DISCORD_TOKEN (bot token)"
+                : "DISCORD_TOKEN (user token)"}
+              . Change it on the server; the token itself is never sent to the
+              browser.
             </p>
           ) : (
             <>
@@ -567,8 +571,14 @@ export default function SettingsDialog({
               </label>
               <label className="settings-check">
                 <span className="settings-check-copy">
-                  <strong>Bot token</strong>
-                  <small>Send this token with the Bot prefix.</small>
+                  <strong>
+                    Bot token{" "}
+                    <span className="token-rec-badge">Recommended</span>
+                  </strong>
+                  <small>
+                    Uses official Discord Bot API permissions (leading
+                    &ldquo;Bot &rdquo; prefix is stripped automatically).
+                  </small>
                 </span>
                 <input
                   type="checkbox"
@@ -579,10 +589,31 @@ export default function SettingsDialog({
               <p className="settings-hint">
                 Held in memory for this session only — never saved or logged.
                 It goes only to your local server, which uses it for Discord.
-                User tokens are self-botting; prefer a bot token.
               </p>
             </>
           )}
+          {(serverToken ? !serverTokenIsBot : !draft.is_bot) ? (
+            <div className="user-token-warning" role="alert">
+              <span className="user-token-warning-icon" aria-hidden="true">
+                <AlertTriangle size={17} strokeWidth={1.6} />
+              </span>
+              <div className="user-token-warning-copy">
+                <strong>User token warning — self-botting risk</strong>
+                <p>
+                  Automating a user account (&ldquo;self-botting&rdquo;) violates
+                  Discord&apos;s Terms of Service and can lead to
+                  platform-manipulation enforcement, account strikes, or
+                  suspension, plus token exposure risk.
+                </p>
+                <p>
+                  Strongly recommended: use a <strong>Bot Token</strong>{" "}
+                  (Developer Portal → Bot → Enable{" "}
+                  <em>Message Content Intent</em> → Invite with{" "}
+                  <em>View Channel</em> + <em>Read Message History</em>).
+                </p>
+              </div>
+            </div>
+          ) : null}
           <p className="settings-identity">{identityLine}</p>
           {!serverToken && draftToken ? (
             <button

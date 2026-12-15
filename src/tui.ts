@@ -3,7 +3,8 @@
  * Interactive terminal launcher.
  *
  * Plain line input and ANSI output, no curses dependency. The token comes from
- * DISCORD_TOKEN or a hidden prompt and is never written to disk.
+ * DISCORD_BOT_TOKEN (recommended), DISCORD_TOKEN, or a hidden prompt and is
+ * never written to disk.
  */
 import { spawn } from "node:child_process";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
@@ -20,6 +21,16 @@ import {
   type CrawlStats,
   discoverAuthor,
 } from "./crawl.js";
+import {
+  BOT_SETUP_DOC_PATH,
+  BOT_TOKEN_ENV,
+  TOKEN_ENV,
+  TokenValidationError,
+  formatDiscordErrorGuidance,
+  formatUserTokenWarning,
+  normalizeToken,
+  resolveTokenConfig,
+} from "./token-policy.js";
 import { humanDuration, parseDate, snowflakeAt, StopSignal } from "./util.js";
 import { VERSION } from "./version.js";
 
@@ -38,7 +49,6 @@ async function readSettingsFile(): Promise<string> {
     return readFile(LEGACY_SETTINGS_PATH, "utf8");
   }
 }
-const TOKEN_ENV = "DISCORD_TOKEN";
 
 const BOLD = "\x1b[1m";
 const DIM = "\x1b[2m";
@@ -165,6 +175,7 @@ export class Launcher {
   private settings: TuiSettings = { ...DEFAULTS };
   private readonly status = new LiveStatus();
   #tokenValue: string | null = null;
+  private isBot = true;
   private account: { id?: string; username?: string } | null = null;
 
   private async loadSettings(): Promise<void> {
@@ -214,10 +225,11 @@ export class Launcher {
   }
 
   private async identify(
-    token: string
+    token: string,
+    isBot: boolean
   ): Promise<{ state: "ok" | "invalid" | "unknown"; account: { id?: string; username?: string } | null }> {
     try {
-      const client = new DiscordClient(token, { rate: 1.5 });
+      const client = new DiscordClient(token, { rate: 1.5, isBot });
       return { state: "ok", account: await client.me() };
     } catch (err) {
       if (err instanceof DiscordError && err.status === 401) {
@@ -229,41 +241,124 @@ export class Launcher {
 
   async signIn(): Promise<boolean> {
     this.header("sign in");
-    let envToken = (process.env[TOKEN_ENV] ?? "").trim();
-    console.log(`  ${BOLD}A token is needed before anything else.${RESET}`);
-    console.log(`  ${DIM}Input is hidden and never written to disk.${RESET}\n`);
+    let envDetected: { token: string; isBot: boolean; envName: string } | null =
+      null;
+    try {
+      const resolved = resolveTokenConfig({});
+      envDetected = {
+        token: resolved.token,
+        isBot: resolved.isBot,
+        envName:
+          resolved.source === "env:DISCORD_BOT_TOKEN"
+            ? BOT_TOKEN_ENV
+            : TOKEN_ENV,
+      };
+    } catch {
+      envDetected = null;
+    }
+
+    console.log(`  ${BOLD}A Discord token is needed before anything else.${RESET}`);
+    console.log(
+      `  ${DIM}Input is hidden and never written to disk. Setup guide: ${BOT_SETUP_DOC_PATH}${RESET}\n`
+    );
+
+    const defaultIsBot = envDetected ? envDetected.isBot : true;
+    console.log(
+      `  ${CYAN}[1]${RESET} Bot token  ${GREEN}(recommended)${RESET} — official API path, scoped read-only permissions`
+    );
+    console.log(
+      `  ${CYAN}[2]${RESET} User token ${YELLOW}(not recommended)${RESET} — ToS / platform-manipulation enforcement risk\n`
+    );
+
+    let modeChoice: string;
+    try {
+      modeChoice = (
+        await question(
+          `  Token type ${DIM}[${defaultIsBot ? "1" : "2"}]${RESET}: `
+        )
+      )
+        .trim()
+        .toLowerCase();
+    } catch {
+      return false;
+    }
+
+    const selectedIsBot =
+      modeChoice === "2" || modeChoice === "user"
+        ? false
+        : modeChoice === "1" || modeChoice === "bot"
+          ? true
+          : defaultIsBot;
+
+    if (!selectedIsBot) {
+      console.log();
+      process.stderr.write(formatUserTokenWarning({ ansi: true }));
+      console.log();
+    }
+
+    let envToken =
+      envDetected && envDetected.isBot === selectedIsBot
+        ? envDetected.token
+        : "";
+    const envLabel =
+      envDetected && envDetected.isBot === selectedIsBot
+        ? envDetected.envName
+        : "";
 
     for (;;) {
-      const hint = envToken ? ` ${DIM}[Enter = ${TOKEN_ENV}]${RESET}` : "";
+      const hint = envToken ? ` ${DIM}[Enter = ${envLabel}]${RESET}` : "";
+      const promptLabel = selectedIsBot
+        ? "Discord Bot token"
+        : "Discord User token";
       let typed: string;
       try {
-        typed = (await hiddenQuestion(`  Discord token${hint}: `)).trim();
+        typed = (await hiddenQuestion(`  ${promptLabel}${hint}: `)).trim();
       } catch {
         return false;
       }
-      const token = typed || envToken;
-      if (!token) {
+      const rawToken = typed || envToken;
+      if (!rawToken) {
         console.log(`\n  ${YELLOW}A token is required.${RESET}\n`);
         continue;
       }
-      const { state, account } = await this.identify(token);
+      let normalized: string;
+      try {
+        normalized = normalizeToken(rawToken).token;
+      } catch (err) {
+        console.log(
+          `\n  ${YELLOW}${err instanceof TokenValidationError ? err.message : err}${RESET}\n`
+        );
+        if (!typed) envToken = "";
+        continue;
+      }
+
+      const { state, account } = await this.identify(normalized, selectedIsBot);
       if (state === "invalid") {
-        console.log(`\n  ${RED}Discord rejected that token.${RESET}\n`);
+        console.log(`\n  ${RED}Discord rejected that token.${RESET}`);
+        const guidance = formatDiscordErrorGuidance(
+          { status: 401, body: "", path: "/users/@me" },
+          { isBot: selectedIsBot }
+        );
+        if (guidance) console.log(`${DIM}${guidance}${RESET}\n`);
         if (typed) continue;
         envToken = "";
         continue;
       }
-      this.#tokenValue = token;
+      this.#tokenValue = normalized;
+      this.isBot = selectedIsBot;
       this.account = account;
+      const modeTag = selectedIsBot
+        ? `${GREEN}bot${RESET}`
+        : `${YELLOW}user${RESET}`;
       if (account) {
         console.log(
-          `\n  ${GREEN}verified${RESET} as ${BOLD}${account.username ?? ""}${RESET} ` +
+          `\n  ${GREEN}verified${RESET} (${modeTag}) as ${BOLD}${account.username ?? ""}${RESET} ` +
             `${DIM}(${account.id ?? ""})${RESET}`
         );
       } else {
         console.log(
           `\n  ${YELLOW}could not verify the token (network?); ` +
-            `continuing anyway${RESET}`
+            `continuing anyway (${modeTag})${RESET}`
         );
       }
       try {
@@ -296,16 +391,29 @@ export class Launcher {
 
   private summary(): void {
     const settings = this.settings;
+    const modeValue = this.isBot
+      ? `${GREEN}Bot token${RESET}`
+      : `${YELLOW}User token (ToS risk)${RESET}`;
+    const sinceDefault =
+      this.isBot || !settings.author
+        ? `${DIM}channel creation${RESET}`
+        : `${DIM}author's first message${RESET}`;
+    const defaultOut = settings.author
+      ? `messages_${settings.author}.json`
+      : settings.channel
+        ? `messages_${settings.channel}.json`
+        : "messages_<channel>.json";
     const rows: Array<[string, string]> = [
+      ["Mode", modeValue],
       ["Channel", settings.channel || `${DIM}not set${RESET}`],
-      ["Author", settings.author || `${DIM}not set${RESET}`],
-      ["Since", settings.since || `${DIM}author's first message${RESET}`],
+      ["Author", settings.author || `${DIM}all authors (whole channel)${RESET}`],
+      ["Since", settings.since || sinceDefault],
       ["Until", settings.until || `${DIM}now${RESET}`],
       [
         "Workers",
         `${settings.workers}   pace ${settings.rate}/s   ranges ${settings.ranges}`,
       ],
-      ["Output", settings.out || `${DIM}messages_<author>.json${RESET}`],
+      ["Output", settings.out || `${DIM}${defaultOut}${RESET}`],
     ];
     for (const [label, value] of rows) {
       console.log(`  ${DIM}${label.padEnd(9)}${RESET} ${value}`);
@@ -314,14 +422,16 @@ export class Launcher {
   }
 
   private menu(): void {
+    const modeLabel = this.isBot ? "bot" : "user";
     const subtitle = this.account
-      ? `signed in as ${this.account.username ?? ""}`
-      : "";
+      ? `signed in as ${this.account.username ?? ""} (${modeLabel})`
+      : `${modeLabel} mode`;
     this.header(subtitle);
     this.summary();
-    console.log(
-      `  ${CYAN}[1]${RESET} Look up author      (count and date range, no crawling)`
-    );
+    const lookupNote = this.isBot
+      ? `${DIM}(user token only — bots scan history directly in Export)${RESET}`
+      : "(count and date range, no crawling)";
+    console.log(`  ${CYAN}[1]${RESET} Look up author      ${lookupNote}`);
     console.log(
       `  ${CYAN}[2]${RESET} Export              (resumes if an earlier run stopped)`
     );
@@ -340,7 +450,7 @@ export class Launcher {
       settings.channel || undefined
     );
     settings.author = await this.ask(
-      "Author ID",
+      "Author ID (blank = whole channel)",
       settings.author || undefined
     );
     settings.guild = await this.ask(
@@ -348,7 +458,7 @@ export class Launcher {
       settings.guild || undefined
     );
     settings.since = await this.ask(
-      "Since (YYYY-MM-DD, blank = first message)",
+      "Since (YYYY-MM-DD, blank = default)",
       settings.since || undefined
     );
     settings.until = await this.ask(
@@ -378,22 +488,33 @@ export class Launcher {
     console.log(`\n  ${GREEN}saved${RESET} to ${SETTINGS_PATH}`);
   }
 
-  private requireTarget(): boolean {
-    if (!this.settings.channel || !this.settings.author) {
-      console.log(
-        `\n  ${YELLOW}Set a channel and author in Settings first.${RESET}`
-      );
+  private requireChannel(requireAuthor = false): boolean {
+    if (!this.settings.channel || (requireAuthor && !this.settings.author)) {
+      const missing = requireAuthor ? "a channel and author" : "a channel";
+      console.log(`\n  ${YELLOW}Set ${missing} in Settings first.${RESET}`);
       return false;
     }
     return true;
   }
 
   private async lookup(): Promise<void> {
-    if (!this.requireTarget()) return;
     this.header("look up author");
+    if (this.isBot) {
+      console.log(
+        `  ${YELLOW}Look up author uses Discord's user-only /messages/search endpoint, ` +
+          `which bot tokens cannot call.${RESET}`
+      );
+      console.log(
+        `  ${DIM}Run [2] Export directly to scan channel history (optionally set Since/Until in Settings).${RESET}`
+      );
+      console.log(`  ${DIM}See ${BOT_SETUP_DOC_PATH} for details.${RESET}`);
+      return;
+    }
+    if (!this.requireChannel(true)) return;
     try {
       const client = new DiscordClient(await this.token(), {
         rate: this.settings.rate,
+        isBot: this.isBot,
       });
       const channelId = this.settings.channel;
       const channel = await client.channel(channelId);
@@ -418,44 +539,73 @@ export class Launcher {
       console.log(
         `  ${RED}${err instanceof Error ? err.message : err}${RESET}`
       );
+      if (err instanceof DiscordError) {
+        const guidance = formatDiscordErrorGuidance(err, { isBot: this.isBot });
+        if (guidance) console.log(`\n${DIM}${guidance}${RESET}`);
+      }
     }
   }
 
   private async export(): Promise<void> {
-    if (!this.requireTarget()) return;
+    if (!this.requireChannel(false)) return;
     this.header("export");
     const settings = this.settings;
+    const author = settings.author.trim() || null;
+    const workdir =
+      settings.work ||
+      (author
+        ? `./crawl_${settings.channel}_${author}`
+        : `./crawl_${settings.channel}`);
+    const outPath =
+      settings.out ||
+      (author ? `messages_${author}.json` : `messages_${settings.channel}.json`);
+
     let client: DiscordClient;
     let channelName: string | null = null;
     let guildId: string;
     let loId: bigint;
     let hiId: bigint;
-    let total: number;
+    let total = 0;
     try {
       client = new DiscordClient(await this.token(), {
         rate: settings.rate,
+        isBot: this.isBot,
       });
       const channel = await client.channel(settings.channel);
       channelName = channel.name ?? null;
       guildId = settings.guild || String(channel.guild_id ?? "");
-      const info = await discoverAuthor(
-        client,
-        guildId,
-        settings.channel,
-        settings.author
-      );
-      total = info.totalResults ?? 0;
-      if (!total) {
+
+      if (this.isBot) {
         console.log(
-          `  ${YELLOW}No messages by that author in this channel.${RESET}`
+          `  ${DIM}Bot mode: scanning channel history directly (Discord's /messages/search is user-only).${RESET}`
         );
-        return;
-      }
-      loId = settings.since
-        ? snowflakeAt(parseDate(settings.since))
-        : info.firstId
-          ? BigInt(info.firstId)
+        loId = settings.since
+          ? snowflakeAt(parseDate(settings.since))
           : BigInt(settings.channel);
+      } else if (!author) {
+        loId = settings.since
+          ? snowflakeAt(parseDate(settings.since))
+          : BigInt(settings.channel);
+      } else {
+        const info = await discoverAuthor(
+          client,
+          guildId,
+          settings.channel,
+          author
+        );
+        total = info.totalResults ?? 0;
+        if (!total) {
+          console.log(
+            `  ${YELLOW}No messages by that author in this channel.${RESET}`
+          );
+          return;
+        }
+        loId = settings.since
+          ? snowflakeAt(parseDate(settings.since))
+          : info.firstId
+            ? BigInt(info.firstId)
+            : BigInt(settings.channel);
+      }
       hiId = settings.until
         ? snowflakeAt(parseDate(settings.until))
         : snowflakeAt(new Date());
@@ -466,13 +616,16 @@ export class Launcher {
       console.log(
         `  ${RED}${err instanceof Error ? err.message : err}${RESET}`
       );
+      if (err instanceof DiscordError) {
+        const guidance = formatDiscordErrorGuidance(err, {
+          isBot: this.isBot,
+          workdir,
+        });
+        if (guidance) console.log(`\n${DIM}${guidance}${RESET}`);
+      }
       return;
     }
 
-    const author = settings.author;
-    const workdir =
-      settings.work || `./crawl_${settings.channel}_${author}`;
-    const outPath = settings.out || `messages_${author}.json`;
     const config: CrawlConfig = {
       channelId: settings.channel,
       authorId: author,
@@ -486,6 +639,7 @@ export class Launcher {
       ranges: settings.ranges,
       workers: settings.workers,
       rate: settings.rate,
+      mode: author ? "author" : "channel",
     };
 
     const stopSignal = new StopSignal();
@@ -544,6 +698,13 @@ export class Launcher {
             : outcome.error
         }${RESET}`
       );
+      if (outcome.error instanceof DiscordError) {
+        const guidance = formatDiscordErrorGuidance(outcome.error, {
+          isBot: this.isBot,
+          workdir,
+        });
+        if (guidance) console.log(`\n${DIM}${guidance}${RESET}`);
+      }
       return;
     }
     if (interrupted) {
@@ -563,6 +724,20 @@ export class Launcher {
         `  ${YELLOW}finished with incomplete ranges.${RESET} ` +
           `See ${workdir}/errors.log, then re-run Export.`
       );
+      const statusMatch = outcome.report.stats.errors
+        .map((line) => ({ line, match: /HTTP (401|403|404)\b/.exec(line) }))
+        .find((entry) => entry.match !== null);
+      if (statusMatch?.match) {
+        const guidance = formatDiscordErrorGuidance(
+          {
+            status: Number(statusMatch.match[1]),
+            body: statusMatch.line,
+            path: "",
+          },
+          { isBot: this.isBot, workdir }
+        );
+        if (guidance) console.log(`\n${DIM}${guidance}${RESET}`);
+      }
       return;
     }
     console.log(`  ${GREEN}done${RESET} → ${outPath}`);
@@ -579,24 +754,26 @@ export class Launcher {
         `${DIM}pages${RESET} ${outcome.report.stats.pages}   ` +
         `${DIM}429s${RESET} ${outcome.report.stats.rateLimited}`
     );
-    try {
-      const window = await client.search(guildId, {
-        channelId: settings.channel,
-        authorId: author,
-        minId: loId,
-        maxId: hiId - 1n,
-      });
-      const searchTotal = window.total_results ?? 0;
-      if (searchTotal && result.total !== searchTotal) {
-        const difference = result.total - searchTotal;
-        console.log(
-          `  ${DIM}note${RESET} search reports ${searchTotal} in this ` +
-            `window (${difference >= 0 ? "+" : ""}${difference}); it can list ` +
-            `messages history no longer returns`
-        );
+    if (!this.isBot && author) {
+      try {
+        const window = await client.search(guildId, {
+          channelId: settings.channel,
+          authorId: author,
+          minId: loId,
+          maxId: hiId - 1n,
+        });
+        const searchTotal = window.total_results ?? 0;
+        if (searchTotal && result.total !== searchTotal) {
+          const difference = result.total - searchTotal;
+          console.log(
+            `  ${DIM}note${RESET} search reports ${searchTotal} in this ` +
+              `window (${difference >= 0 ? "+" : ""}${difference}); it can list ` +
+              `messages history no longer returns`
+          );
+        }
+      } catch {
+        // The count check is best effort.
       }
-    } catch {
-      // The count check is best effort.
     }
   }
 
@@ -619,16 +796,16 @@ export class Launcher {
         remaining * (stats.pages / Math.max(stats.rangesDone, 1));
       eta = `  eta ~${humanDuration(pagesLeft / rate)}`;
     }
-    const matchedPercent = total
-      ? (stats.messagesMatched / total) * 100
-      : 0;
+    const matchedStr =
+      total > 0
+        ? `${stats.messagesMatched.toLocaleString("en-US")}/${total.toLocaleString("en-US")} (${((stats.messagesMatched / total) * 100).toFixed(0)}%)`
+        : stats.messagesMatched.toLocaleString("en-US");
     return [
       `  ${CYAN}${bar(fraction)}${RESET} ${(fraction * 100).toFixed(1)}%`,
       `  ${DIM}ranges${RESET} ${stats.rangesDone}/${stats.rangesTotal}   ` +
         `${DIM}pages${RESET} ${stats.pages}   ` +
         `${DIM}scanned${RESET} ${stats.messagesScanned.toLocaleString("en-US")}`,
-      `  ${DIM}matched${RESET} ${stats.messagesMatched.toLocaleString("en-US")}/${total.toLocaleString("en-US")} ` +
-        `(${matchedPercent.toFixed(0)}%)   ${DIM}rate${RESET} ${rate.toFixed(1)}p/s   ` +
+      `  ${DIM}matched${RESET} ${matchedStr}   ${DIM}rate${RESET} ${rate.toFixed(1)}p/s   ` +
         `${DIM}elapsed${RESET} ${humanDuration(elapsed)}${eta}`,
       `  ${DIM}429s${RESET} ${stats.rateLimited}   ` +
         `${DIM}work${RESET} ${this.settings.work || "default"}`,

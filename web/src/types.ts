@@ -129,6 +129,7 @@ export interface LookupInfo {
   first_id?: string | null;
   last_timestamp?: string | null;
   last_id?: string | null;
+  note?: string | null;
 }
 
 export interface Job {
@@ -155,6 +156,9 @@ export interface Job {
   save_error?: string | null;
   error?: string | null;
   errors?: string[];
+  token_death?: boolean;
+  interrupted_reason?: string | null;
+  no_access_channels?: number;
   output?: JobOutput | null;
   ranges?: RangeInfo[];
   throughput?: ThroughputSample[];
