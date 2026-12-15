@@ -51,3 +51,12 @@ Live evidence: baseline rate 10/8 workers = 146 HTTP 429 in 30.8 min; Round 2 ad
 - Cap concurrency adaptively; fewer workers when limits are tight; jitter to avoid synchronized bursts.
 - Prefer lower default rate with near-zero 429 over max pages/s; report expected tradeoff (pps vs hits).
 - Mocked tests simulating bucket headers + 429s proving near-zero hits and no stalls > Retry-After+epsilon; typecheck + full tests must pass.
+
+## Round 5: live-test evidence + bot-token path (2026-12-15)
+Round 4 live test (rate 3, workers 4): 0 rate-limit hits entire run; 378 pages/6ch at 5.4min, 902 pages/51,989 msgs/9ch at 10.5min, ~1.1-1.6 pps (below 2.2-2.9 expected). At ~11.8min token invalidated mid-crawl (platform-manipulation enforcement again), 42 channels failed, partial 9/51. Conclusion: pacing fixed 429s; user-token automation itself is detected. NO evasion/stealth/fingerprint/detection-avoidance work.
+Tasks:
+1. Diagnose why pps only 1.1-1.6 vs expected 2.2-2.9 (cold-start ramp too slow? bucket headroom? empty ranges? concurrency cap?) and tune offline with mocked tests only.
+2. Make bot-token mode first-class: setup docs, permission/intent checklist, guild/channel discovery limits, what bot cannot see (DMs, no-access channels), graceful partial reporting.
+3. Resume/checkpoint across token death: persist per-channel/range progress so a killed run resumes instead of restarting; manifest + dedup.
+4. Clear in-app warning when is_bot=false about enforcement risk + strike history, recommend bot token.
+Typecheck + full tests must pass. No live Discord calls.
